@@ -93,6 +93,18 @@ class PedidoAdminActionTests(APITestCase):
     def request_admin(self):
         return SimpleNamespace(user=self.admin_user)
 
+    def test_confirmacao_sem_aceite_orienta_admin_e_mantem_reserva(self):
+        pedido = self.criar_pedido(Pedido.Status.RESERVADO)
+        with patch.object(self.model_admin, "message_user") as mensagens:
+            self.model_admin.confirmar_pedidos(
+                self.request_admin(), Pedido.objects.filter(pk=pedido.pk)
+            )
+
+        self.assertIn("Registre o aceite", mensagens.call_args.args[1])
+        pedido.refresh_from_db()
+        self.assertEqual(pedido.status, Pedido.Status.RESERVADO)
+        self.assertIsNone(pedido.confirmado_em)
+
     def test_status_criticos_de_pedido_e_reserva_ficam_readonly_no_admin(self):
         reserva_admin = admin.site._registry[ReservaUnidade]
 
@@ -3800,6 +3812,46 @@ class ReservaUnidadesPedidoAdminTests(APITestCase):
         self.assertIsNotNone(response.data["confirmado_em"])
         self.assertEqual(response.data["confirmado_por"], self.admin.id)
 
+    def test_confirmacao_direta_e_por_status_preservam_aceite_e_reserva(self):
+        self.autenticar_admin()
+        for rota, dados in (
+            ("confirmar", {}),
+            ("alterar-status", {"status": Pedido.Status.CONFIRMADO}),
+        ):
+            with self.subTest(rota=rota):
+                _, unidade, reserva = self.preparar_pedido_confirmavel()
+                self.pedido.taxa_entrega_retirada_snapshot = Decimal("20.00")
+                self.pedido.total_estimado_snapshot = Decimal("240.00")
+                self.pedido.save()
+                aceite = self.pedido.aceite_contrato
+                resposta = self.client.post(
+                    f"/api/admin/pedidos/{self.pedido.pk}/{rota}/", dados, format="json"
+                )
+                self.assertEqual(resposta.status_code, status.HTTP_200_OK)
+                self.pedido.refresh_from_db()
+                self.assertEqual(self.pedido.status, Pedido.Status.CONFIRMADO)
+                self.assertEqual(self.pedido.confirmado_por, self.admin)
+                self.assertIsNotNone(self.pedido.confirmado_em)
+                self.assertEqual(self.pedido.aceite_contrato, aceite)
+                self.assertEqual(self.pedido.aceite_contrato.aceito_em, aceite.aceito_em)
+                atual = ReservaUnidade.objects.get(pedido=self.pedido)
+                self.assertEqual(atual, reserva)
+                self.assertEqual(atual.status, ReservaUnidade.Status.ATIVA)
+                self.assertEqual(atual.unidade_brinquedo, unidade)
+
+    def test_alterar_status_para_confirmado_exige_admin(self):
+        self.preparar_pedido_confirmavel()
+        for usuario in (None, self.usuario):
+            with self.subTest(usuario=usuario):
+                self.client.force_authenticate(usuario)
+                resposta = self.client.post(
+                    f"/api/admin/pedidos/{self.pedido.pk}/alterar-status/",
+                    {"status": Pedido.Status.CONFIRMADO}, format="json",
+                )
+                self.assertEqual(resposta.status_code, status.HTTP_403_FORBIDDEN)
+                self.pedido.refresh_from_db()
+                self.assertEqual(self.pedido.status, Pedido.Status.RESERVADO)
+
     def test_nao_confirma_pedido_se_brinquedo_ficou_indisponivel(self):
         self.autenticar_admin()
         self.preparar_pedido_confirmavel()
@@ -4240,6 +4292,42 @@ class PedidoManualAdminAPITests(APITestCase):
             preco_aluguel=Decimal("100.00"),
             preco_15_dias=Decimal("100.00"),
         )
+
+    def test_salto_manual_sem_aceite_desfaz_reserva_e_preserva_historico(self):
+        Contrato.objects.create(titulo="Contrato", versao="v1", texto="Texto", ativo=True)
+        unidade = UnidadeBrinquedo.objects.create(
+            brinquedo=self.brinquedo, codigo="MANUAL-SALTO",
+            status=UnidadeBrinquedo.Status.DISPONIVEL,
+        )
+        criado = self.client.post(
+            "/api/admin/pedidos/",
+            {
+                "data_inicio": (timezone.localdate() + timedelta(days=5)).isoformat(),
+                "periodo_locacao": "15_dias",
+                "itens": [
+                    {"tipo_item": "brinquedo", "item_id": self.brinquedo.id, "quantidade": 1}
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(criado.status_code, status.HTTP_201_CREATED)
+        pedido = Pedido.objects.get(pk=criado.data["id"])
+        historico = list(pedido.historico.values())
+        for destino in (Pedido.Status.CONFIRMADO, Pedido.Status.EM_LOCACAO, Pedido.Status.RETIRADO):
+            with self.subTest(destino=destino):
+                resposta = self.client.post(
+                    f"/api/admin/pedidos/{pedido.pk}/alterar-status/",
+                    {"status": destino}, format="json",
+                )
+                self.assertEqual(resposta.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn("contrato", resposta.data)
+                pedido.refresh_from_db()
+                unidade.refresh_from_db()
+                self.assertEqual(pedido.status, Pedido.Status.AGUARDANDO_ANALISE)
+                self.assertFalse(hasattr(pedido, "aceite_contrato"))
+                self.assertEqual(list(pedido.historico.values()), historico)
+                self.assertFalse(ReservaUnidade.objects.filter(pedido=pedido).exists())
+                self.assertEqual(unidade.status, UnidadeBrinquedo.Status.DISPONIVEL)
 
     def test_admin_cria_pedido_totalmente_opcional(self):
         response = self.client.post("/api/admin/pedidos/", {}, format="json")

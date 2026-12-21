@@ -1960,29 +1960,6 @@ class GestaoAdminPedidoService:
         return pedido
 
     @staticmethod
-    def _garantir_aceite_whatsapp_para_pedido_manual(pedido):
-        if hasattr(pedido, "aceite_contrato"):
-            return
-        manual = pedido.historico.filter(
-            dados__origem="pedido_manual"
-        ).exists()
-        if not manual:
-            return
-        contrato = ContratoService.obter_contrato_vigente()
-        AceiteContrato.objects.create(
-            pedido=pedido,
-            contrato=contrato,
-            contrato_versao_snapshot=contrato.versao,
-            contrato_titulo_snapshot=contrato.titulo,
-            contrato_texto_snapshot=contrato.texto,
-            nome_cliente_snapshot=pedido.nome_cliente_snapshot,
-            email_cliente_snapshot=pedido.email_cliente_snapshot,
-            aceito_em=timezone.now(),
-            ip=None,
-            user_agent="Aceite informado ao confirmar pedido manual recebido via WhatsApp.",
-        )
-
-    @staticmethod
     def _snapshot_item_manual(dados):
         quantidade = dados["quantidade"]
         if dados["tipo_item"] == ItemCarrinho.TipoItem.BRINQUEDO:
@@ -2308,9 +2285,6 @@ class GestaoAdminPedidoService:
                 ReservaPedidoService.reservar_unidades(pedido)
             pedido = Pedido.objects.get(pk=pedido.pk)
             if ordem[pedido.status] < ordem[Pedido.Status.CONFIRMADO] <= ordem[novo_status]:
-                GestaoAdminPedidoService._garantir_aceite_whatsapp_para_pedido_manual(
-                    pedido
-                )
                 ConfirmacaoPedidoService.confirmar(pedido, usuario_admin)
             pedido = Pedido.objects.get(pk=pedido.pk)
             if ordem[pedido.status] < ordem[Pedido.Status.EM_LOCACAO] <= ordem[novo_status]:
@@ -2346,7 +2320,7 @@ class ConfirmacaoPedidoService:
             )
         if not hasattr(pedido, "aceite_contrato"):
             raise serializers.ValidationError(
-                {"contrato": "Pedido sem contrato aceito."}
+                {"contrato": "Registre o aceite do contrato pelo cliente antes de confirmar o pedido."}
             )
         if not pedido.data_inicio_locacao or not pedido.data_fim_locacao:
             raise serializers.ValidationError(
