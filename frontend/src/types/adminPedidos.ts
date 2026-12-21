@@ -80,6 +80,8 @@ export type AdminPedidoItem = {
 };
 
 export type AdminPedidoAceiteContrato = {
+  canal: string;
+  operador: number | null;
   id: number;
   contrato: number;
   versao_aceita: string;
@@ -143,6 +145,7 @@ export type AdminPedidosPaginatedResponse = {
 };
 
 export type AdminPedidoDetail = {
+  periodo_locacao: NonNullable<AdminPedidoManualPayload["periodo_locacao"]> | null;
   id: number;
   status: AdminPedidoStatus;
   usuario: AdminPedidoUsuarioResumo;
@@ -194,6 +197,9 @@ export type AdminPedidoActionResponse = {
 
 export type AdminPedidoManualPayload = {
   modo?: "manual";
+  remover_inicio?: boolean;
+  remover_periodo?: boolean;
+  confirmar_remocao_itens?: boolean;
   nome?: string;
   telefone?: string;
   email?: string;

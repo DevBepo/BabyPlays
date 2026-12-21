@@ -164,6 +164,20 @@ class DisponibilidadePeriodoAPITests(APITestCase):
             status=status_reserva or ReservaUnidade.Status.ATIVA,
         )
 
+    def test_reservas_incompletas_bloqueiam_apenas_suas_unidades(self):
+        self.criar_unidade()
+        for codigo, inicio, fim in [
+            ("SEM", None, None),
+            ("INICIO", self.data_fim, None),
+            ("FIM", None, self.data_inicio),
+        ]:
+            ReservaUnidade.objects.create(
+                pedido=self.criar_pedido(), unidade_brinquedo=self.criar_unidade(codigo=codigo),
+                data_inicio=inicio, data_fim=fim,
+            )
+        resposta = self.client.get(self.disponibilidade_brinquedo_url(), self.parametros_periodo())
+        self.assertEqual(resposta.data["quantidade_disponivel"], 1)
+
     def test_brinquedo_com_unidade_disponivel_no_periodo_retorna_disponivel(self):
         self.criar_unidade()
 
@@ -293,6 +307,16 @@ class DisponibilidadePeriodoAPITests(APITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn("quantidade", response.data)
+
+    def test_bloqueio_parcial_em_unidade_dedicada_impede_kit(self):
+        item = ItemKitFesta.objects.create(kit=self.kit, brinquedo=self.brinquedo, quantidade=1)
+        unidade = self.criar_unidade()
+        DedicacaoUnidadeKit.objects.create(item_kit=item, unidade=unidade)
+        ReservaUnidade.objects.create(
+            pedido=self.criar_pedido(), unidade_brinquedo=unidade, data_inicio=self.data_inicio,
+        )
+        resposta = self.client.get(self.disponibilidade_kit_url(), self.parametros_periodo())
+        self.assertFalse(resposta.data["disponivel"])
 
     def test_kit_festa_indisponivel_se_faltar_unidade_de_qualquer_item(self):
         item_kit = ItemKitFesta.objects.create(

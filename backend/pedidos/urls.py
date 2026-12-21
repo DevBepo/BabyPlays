@@ -5,6 +5,7 @@ from .views import (
     AdminAgendaView,
     AdminContratoView,
     AdminDashboardView,
+    AdminAceiteWhatsAppView,
     AdminConfirmarPedidoView,
     AdminPedidoDetailView,
     AdminPedidoListView,
@@ -91,6 +92,11 @@ urlpatterns = [
         "admin/pedidos/<int:pedido_id>/alterar-status/",
         AdminAlterarStatusPedidoView.as_view(),
         name="admin-pedido-alterar-status",
+    ),
+    path(
+        "admin/pedidos/<int:pedido_id>/aceite-whatsapp/",
+        AdminAceiteWhatsAppView.as_view(),
+        name="admin-pedido-aceite-whatsapp",
     ),
     path(
         "admin/pedidos/<int:pedido_id>/confirmar/",

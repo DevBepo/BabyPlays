@@ -1,9 +1,10 @@
 "use client";
 
-import Image from "next/image";
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 
+import { BrinquedoEnvioFotosAviso } from "@/components/admin/BrinquedoEnvioFotosAviso";
+import { BrinquedoFotosSelecao } from "@/components/admin/BrinquedoFotosSelecao";
 import { InlineCategoryModal } from "@/components/admin/InlineCategoryModal";
 import { Button } from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
@@ -11,8 +12,11 @@ import { Checkbox } from "@/components/ui/Checkbox";
 import { Input } from "@/components/ui/Input";
 import { Select } from "@/components/ui/Select";
 import { Textarea } from "@/components/ui/TextArea";
-import { criarBrinquedo, listarCategorias, uploadImagensBrinquedo } from "@/services/catalogo";
+import { atualizarBrinquedo, criarBrinquedo, listarCategorias } from "@/services/catalogo";
 import { getApiFieldError, isApiError } from "@/lib/api-error";
+import { confirmarDescarteFotos } from "@/lib/brinquedo-fotos";
+import { useEnvioFotosBrinquedo } from "@/hooks/useEnvioFotosBrinquedo";
+import { useSelecaoFotosBrinquedo } from "@/hooks/useSelecaoFotosBrinquedo";
 import {
   idadeFormParaMeses,
   type IdadeUnidade,
@@ -27,6 +31,7 @@ const IDADE_UNIDADE_OPTIONS: Array<{ value: IdadeUnidade; label: string }> = [
 
 export default function NovoBrinquedo() {
   const router = useRouter();
+  const [cadastroAtualizado, setCadastroAtualizado] = useState(false);
   const [loading, setLoading] = useState(false);
   const [categoriasLoading, setCategoriasLoading] = useState(true);
   const [erro, setErro] = useState<string | null>(null);
@@ -49,56 +54,14 @@ export default function NovoBrinquedo() {
   const [descricao, setDescricao] = useState("");
   const [ativo, setAtivo] = useState(true);
   const [indisponivelCatalogo, setIndisponivelCatalogo] = useState(false);
-  const [imagem, setImagem] = useState<File | null>(null);
-  const [imagensAdicionais, setImagensAdicionais] = useState<File[]>([]);
-  const imagemPreviewUrl = useMemo(
-    () => (imagem ? URL.createObjectURL(imagem) : null),
-    [imagem],
-  );
-  const previewsAdicionais = useMemo(
-    () => imagensAdicionais.map((arquivo) => ({
-      arquivo,
-      url: URL.createObjectURL(arquivo),
-    })),
-    [imagensAdicionais],
-  );
-
-  useEffect(() => {
-    return () => previewsAdicionais.forEach(({ url }) => URL.revokeObjectURL(url));
-  }, [previewsAdicionais]);
-
-  useEffect(() => {
-    return () => {
-      if (imagemPreviewUrl) URL.revokeObjectURL(imagemPreviewUrl);
-    };
-  }, [imagemPreviewUrl]);
-
-  function removerFotoAdicionalSelecionada(arquivo: File) {
-    setImagensAdicionais((atuais) => atuais.filter((item) => item !== arquivo));
-  }
-
-  function adicionarFotosAdicionaisSelecionadas(arquivos: FileList | null) {
-    const novasFotos = Array.from(arquivos ?? []);
-    if (!novasFotos.length) return;
-
-    setImagensAdicionais((atuais) => {
-      const fotosPorChave = new Map(
-        atuais.map((arquivo) => [
-          `${arquivo.name}-${arquivo.size}-${arquivo.lastModified}`,
-          arquivo,
-        ]),
-      );
-
-      novasFotos.forEach((arquivo) => {
-        fotosPorChave.set(
-          `${arquivo.name}-${arquivo.size}-${arquivo.lastModified}`,
-          arquivo,
-        );
-      });
-
-      return Array.from(fotosPorChave.values());
-    });
-  }
+  const [brinquedoCriadoId, setBrinquedoCriadoId] = useState<number | null>(null);
+  const salvandoRef = useRef(false);
+  const selecaoFotos = useSelecaoFotosBrinquedo();
+  const envioFotos = useEnvioFotosBrinquedo({
+    fotos: selecaoFotos.fotos,
+    principalChave: selecaoFotos.principalChave,
+    limparSelecao: selecaoFotos.limparSelecao,
+  });
 
   const categoriasOptions = categorias.map((categoria) => ({
     value: String(categoria.id),
@@ -145,47 +108,134 @@ export default function NovoBrinquedo() {
     };
   }, []);
 
+  async function concluirCadastro() {
+    envioFotos.limparEstadoEnvio();
+    selecaoFotos.limparSelecao();
+    setBrinquedoCriadoId(null);
+    setErro(null);
+    router.push("/admin/brinquedos");
+  }
+
+  async function reenviarFotos() {
+    if (brinquedoCriadoId === null || salvandoRef.current || envioFotos.enviandoFotos) {
+      return;
+    }
+
+    const resultado = await envioFotos.enviarFotos(brinquedoCriadoId);
+    if (resultado === "sucesso") {
+      await concluirCadastro();
+    }
+  }
+
+  function concluirSemReenviar() {
+    if (
+      !confirmarDescarteFotos(
+        selecaoFotos.fotos.length,
+        brinquedoCriadoId !== null,
+      )
+    ) {
+      return;
+    }
+    void concluirCadastro();
+  }
+
+  function descartarESair() {
+    if (
+      !confirmarDescarteFotos(
+        selecaoFotos.fotos.length,
+        brinquedoCriadoId !== null,
+      )
+    ) {
+      return;
+    }
+
+    envioFotos.limparEstadoEnvio();
+    selecaoFotos.limparSelecao();
+    setBrinquedoCriadoId(null);
+    router.push("/admin/brinquedos");
+  }
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (
+      salvandoRef.current ||
+      loading ||
+      envioFotos.enviandoFotos
+    ) {
+      return;
+    }
+
+    salvandoRef.current = true;
+    setCadastroAtualizado(false);
     setLoading(true);
     setErro(null);
     setFieldErrors(undefined);
 
-    try {
-      const novoBrinquedo = await criarBrinquedo({
-        nome,
-        descricao,
-        categoria: categoriaId ? Number(categoriaId) : null,
-        preco_diaria: precoDiaria || null,
-        preco_3_dias: preco3Dias || null,
-        preco_15_dias: preco15Dias || null,
-        preco_30_dias: preco30Dias || null,
-        idade_minima_meses: idadeFormParaMeses(
-          idadeMinimaValor,
-          idadeMinimaUnidade,
-        ),
-        idade_maxima_meses: idadeFormParaMeses(
-          idadeMaximaValor,
-          idadeMaximaUnidade,
-        ),
-        ativo,
-        indisponivel_catalogo: indisponivelCatalogo,
-      });
+    const payload = {
+      nome,
+      descricao,
+      categoria: categoriaId ? Number(categoriaId) : null,
+      preco_diaria: precoDiaria || null,
+      preco_3_dias: preco3Dias || null,
+      preco_15_dias: preco15Dias || null,
+      preco_30_dias: preco30Dias || null,
+      idade_minima_meses: idadeFormParaMeses(
+        idadeMinimaValor,
+        idadeMinimaUnidade,
+      ),
+      idade_maxima_meses: idadeFormParaMeses(
+        idadeMaximaValor,
+        idadeMaximaUnidade,
+      ),
+      ativo,
+      indisponivel_catalogo: indisponivelCatalogo,
+    };
 
-      const arquivos = imagem ? [imagem, ...imagensAdicionais] : imagensAdicionais;
-      if (arquivos.length > 0 && novoBrinquedo.id) {
-        await uploadImagensBrinquedo(novoBrinquedo.id, arquivos, Boolean(imagem));
+    try {
+      if (brinquedoCriadoId !== null) {
+        await atualizarBrinquedo(brinquedoCriadoId, payload);
+        if (envioFotos.pendenciaFotos) {
+          setCadastroAtualizado(true);
+        } else {
+          await concluirCadastro();
+        }
+        return;
       }
 
-      router.push("/admin/brinquedos");
+      let novoBrinquedo;
+      try {
+        novoBrinquedo = await criarBrinquedo(payload);
+      } catch (error: unknown) {
+        if (isApiError(error)) {
+          setErro(error.message);
+          setFieldErrors(error.fieldErrors);
+        } else {
+          setErro(
+            "Nao foi possivel confirmar se o brinquedo foi criado. Verifique a lista de brinquedos antes de tentar novamente.",
+          );
+        }
+        return;
+      }
+
+      setBrinquedoCriadoId(novoBrinquedo.id);
+
+      if (selecaoFotos.fotos.length > 0) {
+        const resultado = await envioFotos.enviarFotos(novoBrinquedo.id);
+        if (resultado !== "sucesso") {
+          return;
+        }
+      }
+
+      await concluirCadastro();
     } catch (error: unknown) {
       if (isApiError(error)) {
         setErro(error.message);
         setFieldErrors(error.fieldErrors);
       } else {
-        setErro("Ocorreu um erro ao salvar o brinquedo ou a imagem.");
+        setErro("Nao foi possivel salvar o brinquedo.");
       }
     } finally {
+      salvandoRef.current = false;
       setLoading(false);
     }
   }
@@ -199,14 +249,36 @@ export default function NovoBrinquedo() {
             Preencha os dados abaixo e anexe uma foto principal.
           </p>
         </div>
-        <Button className="w-full sm:w-auto" variant="outline" onClick={() => router.push("/admin/brinquedos")}>
+        <Button className="w-full sm:w-auto" type="button" variant="outline" onClick={descartarESair}>
           Voltar
         </Button>
       </div>
 
+      {cadastroAtualizado ? <p role="status">Cadastro atualizado com sucesso.</p> : null}
       {erro ? (
         <div className="mb-6 rounded-lg border border-red-100 bg-red-50 p-4 text-red-600">
           {erro}
+        </div>
+      ) : null}
+
+      {brinquedoCriadoId !== null ? (
+        <div className="mb-6">
+          <BrinquedoEnvioFotosAviso
+            titulo={`Brinquedo #${brinquedoCriadoId} criado.`}
+            erroFotos={envioFotos.erroFotos}
+            avisoFotos={envioFotos.avisoFotos}
+            resultadoIncerto={envioFotos.resultadoIncerto}
+            galeriaImagens={envioFotos.galeriaImagens}
+            galeriaCarregando={envioFotos.galeriaCarregando}
+            galeriaErro={envioFotos.galeriaErro}
+            enviandoFotos={envioFotos.enviandoFotos || loading}
+            podeReenviar={selecaoFotos.fotos.length > 0}
+            onReenviar={() => void reenviarFotos()}
+            onRecarregarGaleria={() =>
+              void envioFotos.recarregarGaleria(brinquedoCriadoId)
+            }
+            onConcluirSemReenviar={concluirSemReenviar}
+          />
         </div>
       ) : null}
 
@@ -216,85 +288,21 @@ export default function NovoBrinquedo() {
             <h2 className="mb-4 border-b border-zinc-100 pb-2 text-lg font-semibold text-zinc-800">
               Imagens do brinquedo
             </h2>
-            <div>
-              <p className="text-sm font-semibold text-zinc-900">Foto principal</p>
-              <p className="mt-1 text-xs text-zinc-500">Usada nos cards e na pagina principal.</p>
-              <label
-                htmlFor="foto-principal-novo"
-                className="relative mt-3 flex aspect-square w-full max-w-[280px] cursor-pointer flex-col items-center justify-center overflow-hidden rounded-xl border border-zinc-200 bg-zinc-50 hover:border-teal-400"
-              >
-                {imagemPreviewUrl ? (
-                  <Image src={imagemPreviewUrl} alt="Previa da foto principal" fill className="object-contain p-2" />
-                ) : (
-                <div className="flex flex-col items-center justify-center px-4 text-center text-zinc-500">
-                  <svg
-                    className="mb-4 h-8 w-8 text-zinc-500"
-                    aria-hidden="true"
-                    xmlns="http://www.w3.org/2000/svg"
-                    fill="none"
-                    viewBox="0 0 20 16"
-                  >
-                    <path
-                      stroke="currentColor"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth="2"
-                      d="M13 13h3a3 3 0 0 0 0-6h-.025A5.56 5.56 0 0 0 16 6.5 5.5 5.5 0 0 0 5.207 5.021C5.137 5.017 5.071 5 5 5a4 4 0 0 0 0 8h2.167M10 15V6m0 0L8 8m2-2 2 2"
-                    />
-                  </svg>
-                  <p className="mb-2 text-sm">
-                    <span className="font-semibold">Clique para anexar</span> a imagem do brinquedo
-                  </p>
-                </div>
-                )}
-                <span className="absolute left-2 top-2 rounded-full bg-[#803233] px-2.5 py-1 text-[11px] font-bold text-white shadow-sm">Principal</span>
-                <input
-                  id="foto-principal-novo"
-                  type="file"
-                  className="hidden"
-                  accept="image/*"
-                  onChange={(event) => setImagem(event.target.files?.[0] || null)}
-                />
-              </label>
-              <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-zinc-500">
-                <span className="rounded-md border border-zinc-200 bg-white px-3 py-2 font-semibold text-zinc-700">{imagem ? "Trocar foto" : "Selecionar foto"}</span>
-                {imagem ? <span className="max-w-full truncate">{imagem.name}</span> : null}
-              </div>
-            </div>
-
-            <div className="mt-6 border-t border-zinc-100 pt-5">
-            <h3 className="text-sm font-semibold text-zinc-900">Fotos adicionais</h3>
+            <p className="text-sm font-semibold text-zinc-900">Fotos do brinquedo</p>
             <p className="mt-1 text-xs text-zinc-500">
-              Aparecem somente na galeria da pagina de detalhe.
+              Selecione em varias etapas. A foto marcada como principal aparece nos cards e na pagina inicial.
             </p>
-            <div className="mt-4 flex flex-wrap items-center gap-3">
-              <label htmlFor="fotos-adicionais-novo" className="inline-flex min-h-10 cursor-pointer items-center justify-center rounded-lg bg-teal-700 px-4 text-sm font-semibold text-white shadow-sm hover:bg-teal-800">Adicionar fotos</label>
-              <input
-                id="fotos-adicionais-novo"
-                type="file"
-                className="sr-only"
-                accept="image/jpeg,image/png,image/webp"
-                multiple
-                onChange={(event) => {
-                  adicionarFotosAdicionaisSelecionadas(event.target.files);
-                  event.currentTarget.value = "";
-                }}
+            <div className="mt-4">
+              <BrinquedoFotosSelecao
+                inputId="fotos-adicionais-novo"
+                fotos={selecaoFotos.fotos}
+                principalChave={selecaoFotos.principalChave}
+                onAdicionar={selecaoFotos.adicionarArquivos}
+                onRemover={selecaoFotos.removerFoto}
+                onDefinirPrincipal={selecaoFotos.definirPrincipal}
+                disabled={loading || envioFotos.enviandoFotos || envioFotos.principalPendente}
+                vazioTexto="Nenhuma foto selecionada."
               />
-              <span className="text-xs text-zinc-500">{imagensAdicionais.length ? `${imagensAdicionais.length} foto(s) selecionada(s)` : "Selecione uma ou mais imagens"}</span>
-            </div>
-            {previewsAdicionais.length > 0 ? (
-              <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
-                {previewsAdicionais.map(({ arquivo, url }) => (
-                  <div key={`${arquivo.name}-${arquivo.lastModified}`} className="relative max-w-[160px] overflow-hidden rounded-lg border border-teal-200 bg-white p-1.5 shadow-sm">
-                    <div className="relative aspect-square overflow-hidden rounded-md bg-zinc-50">
-                      <Image src={url} alt={`Previa de ${arquivo.name}`} fill className="object-contain" />
-                      <span className="absolute left-1.5 top-1.5 rounded-full bg-teal-700 px-2 py-0.5 text-[10px] font-bold text-white">Nova</span>
-                    </div>
-                    <button type="button" onClick={() => removerFotoAdicionalSelecionada(arquivo)} className="mt-1.5 w-full rounded-md px-2 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50">Remover da selecao</button>
-                  </div>
-                ))}
-              </div>
-            ) : <div className="mt-4 rounded-lg border border-dashed border-zinc-200 bg-zinc-50 px-4 py-5 text-center text-xs text-zinc-400">Nenhuma foto adicional selecionada.</div>}
             </div>
           </section>
 
@@ -478,7 +486,7 @@ export default function NovoBrinquedo() {
           </div>
 
           <div className="mt-2 flex flex-col-reverse gap-3 border-t border-zinc-100 pt-4 sm:flex-row sm:items-center sm:justify-end">
-            <Button className="w-full sm:w-auto" type="button" variant="ghost" onClick={() => router.push("/admin/brinquedos")}>
+            <Button className="w-full sm:w-auto" type="button" variant="ghost" onClick={descartarESair}>
               Cancelar
             </Button>
             <Button
@@ -486,9 +494,13 @@ export default function NovoBrinquedo() {
               variant="primary"
               className="w-full sm:w-auto"
               loading={loading}
-              disabled={loading || categoriasLoading}
+              disabled={
+                loading ||
+                categoriasLoading ||
+                envioFotos.enviandoFotos
+              }
             >
-              Guardar brinquedo
+              {brinquedoCriadoId !== null ? "Salvar alteracoes" : "Guardar brinquedo"}
             </Button>
           </div>
         </form>

@@ -6,6 +6,7 @@ from django.db import IntegrityError, transaction
 from django.utils import timezone
 from datetime import datetime, time, timedelta
 from decimal import Decimal
+from django.utils.dateparse import parse_datetime
 from unittest.mock import patch
 from rest_framework import status
 from rest_framework.test import APIClient, APITestCase
@@ -92,6 +93,18 @@ class PedidoAdminActionTests(APITestCase):
 
     def request_admin(self):
         return SimpleNamespace(user=self.admin_user)
+
+    def test_confirmacao_sem_aceite_orienta_admin_e_mantem_reserva(self):
+        pedido = self.criar_pedido(Pedido.Status.RESERVADO)
+        with patch.object(self.model_admin, "message_user") as mensagens:
+            self.model_admin.confirmar_pedidos(
+                self.request_admin(), Pedido.objects.filter(pk=pedido.pk)
+            )
+
+        self.assertIn("Registre o aceite", mensagens.call_args.args[1])
+        pedido.refresh_from_db()
+        self.assertEqual(pedido.status, Pedido.Status.RESERVADO)
+        self.assertIsNone(pedido.confirmado_em)
 
     def test_status_criticos_de_pedido_e_reserva_ficam_readonly_no_admin(self):
         reserva_admin = admin.site._registry[ReservaUnidade]
@@ -916,7 +929,7 @@ class CarrinhoAPITests(APITestCase):
             "390.00",
         )
 
-    def test_checkout_rejeita_kit_festa_com_reserva_conflitante_no_periodo(self):
+    def _kit_no_carrinho_com_reserva_futura(self):
         self.adicionar_kit_festa()
         data_inicio = timezone.localdate() + timedelta(days=30)
         data_fim = data_inicio + timedelta(days=2)
@@ -941,6 +954,18 @@ class CarrinhoAPITests(APITestCase):
             status=ReservaUnidade.Status.ATIVA,
         )
 
+        return data_inicio, data_fim
+
+    def test_checkout_sem_datas_nao_reserva_kit_com_compromisso_futuro(self):
+        self._kit_no_carrinho_com_reserva_futura()
+        response = self.converter_carrinho_em_pedido(
+            data_inicio_locacao=None, data_fim_locacao=None, data_evento_pretendida=None,
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(ReservaUnidade.objects.count(), 1)
+
+    def test_checkout_rejeita_kit_festa_com_reserva_conflitante_no_periodo(self):
+        data_inicio, data_fim = self._kit_no_carrinho_com_reserva_futura()
         response = self.converter_carrinho_em_pedido(
             data_inicio_locacao=str(data_inicio),
             data_fim_locacao=str(data_fim),
@@ -1588,10 +1613,45 @@ class CarrinhoAPITests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
         pedido = Pedido.objects.get()
         aceite = pedido.aceite_contrato
+        self.assertEqual(aceite.canal, "site")
+        self.assertIsNone(aceite.operador)
         self.assertEqual(aceite.contrato, contrato)
         self.assertEqual(aceite.contrato_titulo_snapshot, contrato.titulo)
         self.assertEqual(aceite.contrato_versao_snapshot, contrato.versao)
         self.assertEqual(aceite.contrato_texto_snapshot, contrato.texto)
+
+    def test_checkout_recusa_contrato_alterado_durante_cotacao(self):
+        contrato = self.criar_contrato()
+        self.adicionar_brinquedo()
+
+        class TaxaComAlteracao(FakeTaxaEntregaRetiradaService):
+            def calcular(self, **kwargs):
+                contrato.texto = "Novo texto"
+                contrato.save()
+                return super().calcular(**kwargs)
+
+        resposta = self.converter_carrinho_em_pedido(
+            contrato=contrato, taxa_service=TaxaComAlteracao(),
+        )
+        self.assertEqual(resposta.status_code, 400)
+        self.assertFalse(Pedido.objects.exists())
+        self.assertFalse(AceiteContrato.objects.exists())
+
+    def test_checkout_recusa_contrato_desativado_durante_cotacao(self):
+        contrato = self.criar_contrato()
+        self.adicionar_brinquedo()
+
+        class TaxaComDesativacao(FakeTaxaEntregaRetiradaService):
+            def calcular(self, **kwargs):
+                contrato.ativo = False
+                contrato.save()
+                return super().calcular(**kwargs)
+
+        resposta = self.converter_carrinho_em_pedido(
+            contrato=contrato, taxa_service=TaxaComDesativacao(),
+        )
+        self.assertEqual(resposta.status_code, 400)
+        self.assertFalse(Pedido.objects.exists())
 
     def test_pedido_nasce_com_status_aguardando_analise(self):
         self.adicionar_brinquedo()
@@ -1781,6 +1841,22 @@ class CarrinhoAPITests(APITestCase):
         self.assertNotIn("contrato_texto_snapshot", response.data)
         self.assertNotIn("ip", response.data)
 
+    def test_aceite_direto_bloqueia_contrato_vigente(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        if not connection.features.has_select_for_update:
+            self.skipTest("Banco sem bloqueio de linha")
+        contrato = self.criar_contrato()
+        pedido_id = self.criar_pedido_legado_sem_aceite(contrato)
+        with CaptureQueriesContext(connection) as consultas:
+            resposta = self.aceitar_contrato(pedido_id, contrato=contrato)
+        self.assertEqual(resposta.status_code, 201)
+        self.assertTrue(any(
+            'FROM "pedidos_contrato"' in q["sql"] and "FOR UPDATE" in q["sql"]
+            for q in consultas
+        ))
+
     def test_ip_invalido_do_proxy_nao_causa_erro_500_no_aceite(self):
         contrato = self.criar_contrato()
         pedido_id = self.criar_pedido_legado_sem_aceite(contrato)
@@ -1889,6 +1965,17 @@ class CarrinhoAPITests(APITestCase):
 
 
 class PedidoAdminAPITests(APITestCase):
+    def test_sem_saida_fisica_exige_booleano_json(self):
+        from .serializers import AlterarStatusPedidoAdminSerializer
+
+        for valor in ("true", "false", 1, 0, [], {}, None):
+            with self.subTest(valor=valor):
+                serializer = AlterarStatusPedidoAdminSerializer(data={
+                    "status": Pedido.Status.CONFIRMADO, "sem_saida_fisica": valor,
+                })
+                self.assertFalse(serializer.is_valid())
+                self.assertIn("sem_saida_fisica", serializer.errors)
+
     lista_url = "/api/admin/pedidos/"
 
     def setUp(self):
@@ -2388,6 +2475,10 @@ class PedidoAdminAPITests(APITestCase):
         self.assertEqual(pedido.status, Pedido.Status.CANCELADO)
         self.assertEqual(reserva.status, ReservaUnidade.Status.CANCELADA)
         self.assertEqual(unidade.status, UnidadeBrinquedo.Status.STANDBY)
+        self.client.delete(self.detalhe_url(pedido))
+        self.assertEqual(pedido.historico.get().dados["unidades"], [
+            {"id": unidade.pk, "status": "standby"}
+        ])
 
     def test_admin_exclui_pedido_retirado_sem_liberar_unidade(self):
         self.autenticar_admin()
@@ -2410,6 +2501,33 @@ class PedidoAdminAPITests(APITestCase):
         self.assertEqual(reserva.status, ReservaUnidade.Status.ENCERRADA)
         self.assertEqual(unidade.status, UnidadeBrinquedo.Status.HIGIENIZACAO)
 
+        self.assertEqual(pedido.historico.count(), 1)
+
+    def test_cancelar_reserva_futura_preserva_locacao_atual(self):
+        self.autenticar_admin()
+        atual = self.criar_pedido(status_pedido=Pedido.Status.EM_LOCACAO)
+        reserva = self.criar_reserva(atual, self.criar_item(atual))
+        unidade = reserva.unidade_brinquedo
+        unidade.status = UnidadeBrinquedo.Status.EM_LOCACAO
+        unidade.save()
+        futuro = self.criar_pedido(status_pedido=Pedido.Status.RESERVADO)
+        futuro.data_inicio_locacao = self.data_fim
+        futuro.data_fim_locacao = self.data_fim + timedelta(days=3)
+        futuro.save()
+        ReservaUnidade.objects.create(
+            pedido=futuro, item_pedido=self.criar_item(futuro), unidade_brinquedo=unidade,
+            data_inicio=futuro.data_inicio_locacao, data_fim=futuro.data_fim_locacao,
+            status=ReservaUnidade.Status.ATIVA,
+        )
+
+        response = self.client.delete(self.detalhe_url(futuro))
+
+        self.assertEqual(response.status_code, 204)
+        unidade.refresh_from_db()
+        reserva.refresh_from_db()
+        self.assertEqual(unidade.status, UnidadeBrinquedo.Status.EM_LOCACAO)
+        self.assertEqual(reserva.status, ReservaUnidade.Status.ATIVA)
+
     def test_admin_reverte_pedido_em_locacao_para_aguardando_analise(self):
         self.autenticar_admin()
         pedido = self.criar_pedido(status_pedido=Pedido.Status.EM_LOCACAO)
@@ -2419,9 +2537,27 @@ class PedidoAdminAPITests(APITestCase):
         unidade.status = UnidadeBrinquedo.Status.EM_LOCACAO
         unidade.save(update_fields=["status", "atualizado_em"])
 
+        for destino in (Pedido.Status.AGUARDANDO_ANALISE, Pedido.Status.RESERVADO, Pedido.Status.CONFIRMADO):
+            for dados in ({}, {"sem_saida_fisica": False}, {"sem_saida_fisica": "true"}):
+                response = self.client.post(
+                    f"/api/admin/pedidos/{pedido.id}/alterar-status/",
+                    {"status": destino, **dados}, format="json",
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("sem_saida_fisica", response.data)
         response = self.client.post(
             f"/api/admin/pedidos/{pedido.id}/alterar-status/",
-            {"status": Pedido.Status.AGUARDANDO_ANALISE},
+            {"status": Pedido.Status.CONFIRMADO, "sem_saida_fisica": True}, format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("contrato", response.data)
+        self.assertFalse(pedido.historico.exists())
+        reserva.refresh_from_db()
+        self.assertEqual(reserva.status, ReservaUnidade.Status.ATIVA)
+
+        response = self.client.post(
+            f"/api/admin/pedidos/{pedido.id}/alterar-status/",
+            {"status": Pedido.Status.AGUARDANDO_ANALISE, "sem_saida_fisica": True},
             format="json",
         )
 
@@ -2432,6 +2568,10 @@ class PedidoAdminAPITests(APITestCase):
         self.assertEqual(pedido.status, Pedido.Status.AGUARDANDO_ANALISE)
         self.assertEqual(reserva.status, ReservaUnidade.Status.CANCELADA)
         self.assertEqual(unidade.status, UnidadeBrinquedo.Status.DISPONIVEL)
+
+        dados = pedido.historico.get().dados
+        self.assertTrue(dados["sem_saida_fisica"])
+        self.assertEqual(dados["unidades"], [{"id": unidade.pk, "status": "disponivel"}])
 
     def test_endpoint_publico_continua_listando_apenas_pedidos_do_usuario(self):
         pedido_usuario = self.criar_pedido()
@@ -3169,6 +3309,247 @@ class PedidoAdminAgendaAPITests(APITestCase):
             ["locacao_em_andamento", "retirada"],
         )
 
+    def test_agenda_preserva_condicao_de_aceite_e_data_operacional(self):
+        self.autenticar_admin()
+        data_criacao = self.data_inicio - timedelta(days=20)
+        data_operacional = self.data_inicio + timedelta(days=2)
+        reserva = self.criar_pedido(
+            Pedido.Status.RESERVADO,
+            data_inicio=data_operacional,
+            nome_snapshot="Cliente reserva com aceite",
+        )
+        contrato_pendente = self.criar_pedido(
+            Pedido.Status.RESERVADO,
+            data_inicio=data_operacional,
+            nome_snapshot="Cliente reserva sem aceite",
+        )
+        self.definir_data_criacao(reserva, data_criacao)
+        self.definir_data_criacao(contrato_pendente, data_criacao)
+        self.criar_item_brinquedo(reserva)
+        self.criar_item_brinquedo(contrato_pendente)
+        self.criar_aceite(reserva)
+
+        response = self.client.get(
+            self.agenda_url,
+            self.parametros(tipo="reserva,contrato_pendente"),
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        eventos_por_pedido = {
+            evento["pedido"]["id"]: evento
+            for evento in response.data["eventos"]
+        }
+        self.assertEqual(
+            eventos_por_pedido[reserva.id]["tipo"],
+            "reserva",
+        )
+        self.assertEqual(
+            eventos_por_pedido[contrato_pendente.id]["tipo"],
+            "contrato_pendente",
+        )
+        self.assertEqual(
+            eventos_por_pedido[reserva.id]["data"],
+            data_operacional.isoformat(),
+        )
+        self.assertEqual(
+            eventos_por_pedido[contrato_pendente.id]["data"],
+            data_operacional.isoformat(),
+        )
+
+    def test_pendencia_global_segue_tipo_e_exclui_evento_visivel(self):
+        self.autenticar_admin()
+        pedido = self.criar_pedido(Pedido.Status.RESERVADO)
+        self.remover_datas_operacionais(pedido)
+        self.definir_data_criacao(pedido, self.data_inicio)
+        self.criar_item_brinquedo(pedido)
+        self.criar_unidade(codigo="AGENDA-PENDENCIA-001")
+        self.criar_aceite(pedido)
+
+        sem_filtro = self.client.get(self.agenda_url, self.parametros())
+        filtro_reserva = self.client.get(
+            self.agenda_url,
+            self.parametros(tipo="reserva"),
+        )
+        filtro_entrega = self.client.get(
+            self.agenda_url,
+            self.parametros(tipo="entrega"),
+        )
+
+        self.assertEqual(sem_filtro.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [evento["tipo"] for evento in sem_filtro.data["eventos"]],
+            ["reserva"],
+        )
+        self.assertEqual(sem_filtro.data["pedidos_sem_data"], [])
+        self.assertEqual(sem_filtro.data["resumo"]["total"], 1)
+        self.assertEqual(sem_filtro.data["resumo"]["sem_data"], 0)
+
+        self.assertEqual(filtro_reserva.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [evento["pedido"]["id"] for evento in filtro_reserva.data["eventos"]],
+            [pedido.id],
+        )
+        self.assertEqual(filtro_reserva.data["pedidos_sem_data"], [])
+        self.assertEqual(filtro_reserva.data["resumo"]["sem_data"], 0)
+
+        self.assertEqual(filtro_entrega.status_code, status.HTTP_200_OK)
+        self.assertEqual(filtro_entrega.data["eventos"], [])
+        self.assertEqual(
+            [pendencia["id"] for pendencia in filtro_entrega.data["pedidos_sem_data"]],
+            [pedido.id],
+        )
+        self.assertEqual(filtro_entrega.data["resumo"], {
+            "total": 0,
+            "sem_data": 1,
+            "por_tipo": {
+                "aguardando_analise": 0,
+                "reserva": 0,
+                "entrega": 0,
+                "retirada": 0,
+                "contrato_pendente": 0,
+                "locacao_em_andamento": 0,
+            },
+        })
+
+    def test_pendencia_global_mantem_status_ao_navegar_e_recarregar(self):
+        self.autenticar_admin()
+        pedido = self.criar_pedido(Pedido.Status.RESERVADO)
+        self.remover_datas_operacionais(pedido)
+        self.definir_data_criacao(pedido, self.data_inicio)
+        self.criar_item_brinquedo(pedido)
+        self.criar_aceite(pedido)
+
+        periodo_atual = self.parametros(tipo="entrega", status=Pedido.Status.RESERVADO)
+        outra_semana = {
+            "inicio": (self.data_inicio + timedelta(days=14)).isoformat(),
+            "fim": (self.data_inicio + timedelta(days=20)).isoformat(),
+            "tipo": "entrega",
+            "status": Pedido.Status.RESERVADO,
+        }
+
+        primeira_atual = self.client.get(self.agenda_url, periodo_atual)
+        segunda_atual = self.client.get(self.agenda_url, periodo_atual)
+        outra = self.client.get(self.agenda_url, outra_semana)
+
+        self.assertEqual(primeira_atual.status_code, status.HTTP_200_OK)
+        self.assertEqual(primeira_atual.data, segunda_atual.data)
+        for resposta in (primeira_atual, outra):
+            self.assertEqual(resposta.data["eventos"], [])
+            self.assertEqual(
+                [pendencia["id"] for pendencia in resposta.data["pedidos_sem_data"]],
+                [pedido.id],
+            )
+            self.assertEqual(
+                resposta.data["pedidos_sem_data"][0]["status"],
+                Pedido.Status.RESERVADO,
+            )
+            self.assertEqual(resposta.data["resumo"]["total"], 0)
+            self.assertEqual(resposta.data["resumo"]["sem_data"], 1)
+
+    def test_pendencias_respeitam_filtro_de_status(self):
+        self.autenticar_admin()
+        aguardando = self.criar_pedido(
+            Pedido.Status.AGUARDANDO_ANALISE,
+            nome_snapshot="Cliente aguardando",
+        )
+        reservado = self.criar_pedido(
+            Pedido.Status.RESERVADO,
+            nome_snapshot="Cliente reservado",
+        )
+        for pedido in (aguardando, reservado):
+            self.remover_datas_operacionais(pedido)
+            self.definir_data_criacao(pedido, self.data_inicio - timedelta(days=10))
+            self.criar_item_brinquedo(pedido)
+
+        sem_filtro = self.client.get(self.agenda_url, self.parametros())
+        apenas_aguardando = self.client.get(
+            self.agenda_url,
+            self.parametros(status=Pedido.Status.AGUARDANDO_ANALISE),
+        )
+        apenas_reservado = self.client.get(
+            self.agenda_url,
+            self.parametros(status=Pedido.Status.RESERVADO),
+        )
+
+        self.assertEqual(sem_filtro.status_code, status.HTTP_200_OK)
+        self.assertEqual(sem_filtro.data["eventos"], [])
+        self.assertEqual(
+            [pendencia["id"] for pendencia in sem_filtro.data["pedidos_sem_data"]],
+            [aguardando.id, reservado.id],
+        )
+        self.assertEqual(sem_filtro.data["resumo"]["sem_data"], 2)
+
+        self.assertEqual(apenas_aguardando.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [pendencia["id"] for pendencia in apenas_aguardando.data["pedidos_sem_data"]],
+            [aguardando.id],
+        )
+        self.assertEqual(apenas_aguardando.data["resumo"]["sem_data"], 1)
+        self.assertEqual(apenas_aguardando.data["resumo"]["total"], 0)
+
+        self.assertEqual(apenas_reservado.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [pendencia["id"] for pendencia in apenas_reservado.data["pedidos_sem_data"]],
+            [reservado.id],
+        )
+        self.assertEqual(apenas_reservado.data["resumo"]["sem_data"], 1)
+        self.assertEqual(apenas_reservado.data["resumo"]["total"], 0)
+
+    def test_agenda_nao_deduplica_eventos_do_mesmo_pedido_no_calendario(self):
+        self.autenticar_admin()
+        pedido = self.criar_pedido(
+            Pedido.Status.EM_LOCACAO,
+            data_inicio=self.data_inicio,
+            data_fim=self.data_inicio + timedelta(days=2),
+        )
+        self.criar_item_brinquedo(pedido)
+        self.criar_unidade(
+            status_unidade=UnidadeBrinquedo.Status.EM_LOCACAO,
+            codigo="AGENDA-DOIS-EVENTOS-001",
+        )
+
+        response = self.client.get(self.agenda_url, self.parametros())
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(response.data["eventos"]), 2)
+        self.assertEqual(
+            {evento["pedido"]["id"] for evento in response.data["eventos"]},
+            {pedido.id},
+        )
+        self.assertEqual(
+            [evento["tipo"] for evento in response.data["eventos"]],
+            ["locacao_em_andamento", "retirada"],
+        )
+        self.assertEqual(response.data["resumo"]["total"], 2)
+        self.assertEqual(response.data["resumo"]["por_tipo"]["locacao_em_andamento"], 1)
+        self.assertEqual(response.data["resumo"]["por_tipo"]["retirada"], 1)
+
+    def test_pendencias_nao_expoem_dados_de_auditoria_do_aceite(self):
+        self.autenticar_admin()
+        pedido = self.criar_pedido(Pedido.Status.CONFIRMADO)
+        self.remover_datas_operacionais(pedido)
+        self.definir_data_criacao(pedido, self.data_inicio - timedelta(days=10))
+        self.criar_item_brinquedo(pedido)
+        self.criar_aceite(pedido)
+
+        response = self.client.get(
+            self.agenda_url,
+            self.parametros(tipo="entrega"),
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(response.data["pedidos_sem_data"]), 1)
+        pendencia = response.data["pedidos_sem_data"][0]
+        for campo in (
+            "aceite_contrato",
+            "email_cliente_snapshot",
+            "ip",
+            "user_agent",
+            "contrato_texto_snapshot",
+            "contrato_versao_snapshot",
+        ):
+            self.assertNotIn(campo, pendencia)
+
     def test_locacao_em_andamento_nao_muda_de_data_ao_navegar_na_agenda(self):
         self.autenticar_admin()
         pedido = self.criar_pedido(
@@ -3499,6 +3880,76 @@ class ReservaUnidadesPedidoAdminTests(APITestCase):
         self.pedido.save(update_fields=["status", "atualizado_em"])
         return item, unidade, reserva
 
+    def test_composicao_incompleta_impede_reagendamento_e_renovacao(self):
+        self.autenticar_admin()
+        self.pedido = self.criar_pedido(status_pedido=Pedido.Status.RESERVADO)
+        item = self.criar_item_brinquedo(quantidade=2)
+        reserva = self.criar_reserva(self.criar_unidade(), item=item)
+        url = f"/api/admin/pedidos/{self.pedido.pk}/"
+        fim = self.data_fim + timedelta(days=1)
+        for enviar, destino, dados in [
+            (self.client.patch, url, {
+                "data_inicio_locacao": self.data_inicio, "data_fim_locacao": fim,
+            }),
+            (self.client.post, url + "renovar/", {"nova_data_fim": fim}),
+        ]:
+            with self.subTest(destino=destino):
+                resposta = enviar(destino, dados, format="json")
+                self.assertEqual(resposta.status_code, 400)
+                self.assertIn("reservas", resposta.data)
+                self.pedido.refresh_from_db()
+                reserva.refresh_from_db()
+                self.assertEqual(self.pedido.data_fim_locacao, self.data_fim)
+                self.assertEqual(reserva.data_fim, self.data_fim)
+                self.assertFalse(self.pedido.historico.exists())
+
+    def test_bloqueio_parcial_na_segunda_unidade_preserva_datas_de_todas(self):
+        self.autenticar_admin()
+        self.pedido = self.criar_pedido(status_pedido=Pedido.Status.RESERVADO)
+        item = self.criar_item_brinquedo(quantidade=2)
+        for codigo in ("A", "B"):
+            unidade = self.criar_unidade(codigo=codigo)
+            self.criar_reserva(unidade, item=item)
+        url = f"/api/admin/pedidos/{self.pedido.pk}/"
+        fim = self.data_fim + timedelta(days=1)
+        dados = {"data_inicio_locacao": self.data_inicio, "data_fim_locacao": fim}
+        resposta = self.client.patch(url, dados, format="json")
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+
+        ReservaUnidade.objects.create(
+            pedido=self.criar_pedido(), unidade_brinquedo=unidade, data_inicio=fim,
+        )
+        novo_fim = fim + timedelta(days=1)
+        for acao, enviar, destino, payload in [
+            ("reagendar", self.client.patch, url, {**dados, "data_fim_locacao": novo_fim}),
+            ("renovar", self.client.post, url + "renovar/", {"nova_data_fim": novo_fim}),
+        ]:
+            with self.subTest(acao=acao):
+                resposta = enviar(destino, payload, format="json")
+                self.assertIn("disponibilidade", resposta.data)
+                self.pedido.refresh_from_db()
+                self.assertEqual(self.pedido.data_fim_locacao, fim)
+                self.assertEqual(
+                    list(self.pedido.reservas_unidades.values_list("data_fim", flat=True)),
+                    [fim, fim],
+                )
+
+    def test_aloca_intervalo_entre_reservas_adjacentes(self):
+        self.autenticar_admin()
+        self.pedido = self.criar_pedido()
+        self.criar_item_brinquedo()
+        unidade = self.criar_unidade()
+        for inicio, fim in [
+            (self.data_inicio - timedelta(days=1), self.data_inicio),
+            (self.data_fim, self.data_fim + timedelta(days=1)),
+        ]:
+            ReservaUnidade.objects.create(
+                pedido=self.criar_pedido(), unidade_brinquedo=unidade,
+                data_inicio=inicio, data_fim=fim,
+            )
+        resposta = self.client.post(self.url(), {}, format="json")
+        self.assertEqual(resposta.status_code, status.HTTP_200_OK, resposta.data)
+
     def test_admin_reserva_unidades_de_pedido_com_brinquedo_avulso(self):
         self.autenticar_admin()
         self.pedido = self.criar_pedido()
@@ -3637,6 +4088,13 @@ class ReservaUnidadesPedidoAdminTests(APITestCase):
         self.assertIsNone(reserva.data_inicio)
         self.assertIsNone(reserva.data_fim)
 
+        outro = self.criar_pedido()
+        self.criar_item_brinquedo(pedido=outro)
+        resposta = self.client.post(self.url(outro), {}, format="json")
+        self.assertEqual(resposta.status_code, 400)
+        self.assertIn("disponibilidade", resposta.data)
+        self.assertFalse(outro.reservas_unidades.exists())
+
     def test_reserva_rejeita_periodo_invalido(self):
         self.autenticar_admin()
         self.pedido = self.criar_pedido(periodo=False)
@@ -3706,6 +4164,24 @@ class ReservaUnidadesPedidoAdminTests(APITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn("disponibilidade", response.data)
+
+    def test_conflito_no_ultimo_componente_desfaz_reservas_do_kit(self):
+        self.autenticar_admin()
+        self.pedido = self.criar_pedido()
+        self.criar_item_kit_personalizado()
+        self.criar_unidade()
+        self.criar_unidade()
+        ocupada = self.criar_unidade(brinquedo=self.outro_brinquedo)
+        anterior = self.criar_reserva(ocupada, pedido=self.criar_pedido())
+
+        resposta = self.client.post(self.url(), {}, format="json")
+
+        self.assertEqual(resposta.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("disponibilidade", resposta.data)
+        self.pedido.refresh_from_db()
+        self.assertEqual(self.pedido.status, Pedido.Status.AGUARDANDO_ANALISE)
+        self.assertFalse(self.pedido.historico.exists())
+        self.assertEqual(ReservaUnidade.objects.get(), anterior)
 
     def test_falta_de_estoque_gera_rollback_total_sem_reserva_parcial(self):
         self.autenticar_admin()
@@ -3799,6 +4275,46 @@ class ReservaUnidadesPedidoAdminTests(APITestCase):
         self.assertEqual(response.data["status"], Pedido.Status.CONFIRMADO)
         self.assertIsNotNone(response.data["confirmado_em"])
         self.assertEqual(response.data["confirmado_por"], self.admin.id)
+
+    def test_confirmacao_direta_e_por_status_preservam_aceite_e_reserva(self):
+        self.autenticar_admin()
+        for rota, dados in (
+            ("confirmar", {}),
+            ("alterar-status", {"status": Pedido.Status.CONFIRMADO}),
+        ):
+            with self.subTest(rota=rota):
+                _, unidade, reserva = self.preparar_pedido_confirmavel()
+                self.pedido.taxa_entrega_retirada_snapshot = Decimal("20.00")
+                self.pedido.total_estimado_snapshot = Decimal("240.00")
+                self.pedido.save()
+                aceite = self.pedido.aceite_contrato
+                resposta = self.client.post(
+                    f"/api/admin/pedidos/{self.pedido.pk}/{rota}/", dados, format="json"
+                )
+                self.assertEqual(resposta.status_code, status.HTTP_200_OK)
+                self.pedido.refresh_from_db()
+                self.assertEqual(self.pedido.status, Pedido.Status.CONFIRMADO)
+                self.assertEqual(self.pedido.confirmado_por, self.admin)
+                self.assertIsNotNone(self.pedido.confirmado_em)
+                self.assertEqual(self.pedido.aceite_contrato, aceite)
+                self.assertEqual(self.pedido.aceite_contrato.aceito_em, aceite.aceito_em)
+                atual = ReservaUnidade.objects.get(pedido=self.pedido)
+                self.assertEqual(atual, reserva)
+                self.assertEqual(atual.status, ReservaUnidade.Status.ATIVA)
+                self.assertEqual(atual.unidade_brinquedo, unidade)
+
+    def test_alterar_status_para_confirmado_exige_admin(self):
+        self.preparar_pedido_confirmavel()
+        for usuario in (None, self.usuario):
+            with self.subTest(usuario=usuario):
+                self.client.force_authenticate(usuario)
+                resposta = self.client.post(
+                    f"/api/admin/pedidos/{self.pedido.pk}/alterar-status/",
+                    {"status": Pedido.Status.CONFIRMADO}, format="json",
+                )
+                self.assertEqual(resposta.status_code, status.HTTP_403_FORBIDDEN)
+                self.pedido.refresh_from_db()
+                self.assertEqual(self.pedido.status, Pedido.Status.RESERVADO)
 
     def test_nao_confirma_pedido_se_brinquedo_ficou_indisponivel(self):
         self.autenticar_admin()
@@ -4068,6 +4584,18 @@ class ReservaUnidadesPedidoAdminTests(APITestCase):
         )
         self.assertEqual(item.pedido, self.pedido)
 
+    def test_salto_para_retirado_registra_origem_uma_vez(self):
+        self.autenticar_admin()
+        self.preparar_pedido_confirmado()
+        resposta = self.client.post(
+            f"/api/admin/pedidos/{self.pedido.pk}/alterar-status/",
+            {"status": "retirado"}, format="json",
+        )
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        dados = self.pedido.historico.get().dados
+        self.assertEqual(dados["anterior"], "confirmado")
+        self.assertEqual(dados["novo"], "retirado")
+
     def test_admin_registra_retirada_de_pedido_em_locacao(self):
         self.autenticar_admin()
         item, unidade, reserva = self.preparar_pedido_em_locacao()
@@ -4148,6 +4676,39 @@ class ReservaUnidadesPedidoAdminTests(APITestCase):
             ).count(),
             1,
         )
+
+    def test_retirada_admin_registra_destino_e_operador(self):
+        _, unidade, _ = self.preparar_pedido_em_locacao()
+        model_admin = admin.site._registry[Pedido]
+        with patch.object(model_admin, "message_user"):
+            model_admin.registrar_retirada(
+                SimpleNamespace(user=self.admin), Pedido.objects.filter(pk=self.pedido.pk)
+            )
+        evento = self.pedido.historico.get()
+        self.assertEqual(evento.usuario_admin, self.admin)
+        self.assertEqual(evento.dados["unidades"], [{"id": unidade.pk, "status": "higienizacao"}])
+
+    def test_reversao_multiunidade_respeita_manutencao(self):
+        self.autenticar_admin()
+        self.pedido = self.criar_pedido(status_pedido=Pedido.Status.EM_LOCACAO)
+        item = self.criar_item_brinquedo(quantidade=2)
+        for codigo, estado in (("CAMA-001", "em_locacao"), ("CAMA-002", "manutencao")):
+            unidade = self.criar_unidade(codigo=codigo)
+            unidade.status = estado
+            unidade.save()
+            self.criar_reserva(unidade, item=item)
+
+        response = self.client.post(
+            f"/api/admin/pedidos/{self.pedido.pk}/alterar-status/",
+            {"status": "aguardando_analise", "sem_saida_fisica": True}, format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.pedido.refresh_from_db()
+        self.assertEqual(self.pedido.status, Pedido.Status.EM_LOCACAO)
+        self.assertFalse(self.pedido.historico.exists())
+        reservas = ReservaUnidade.objects.filter(pedido=self.pedido, status="ativa").order_by("id")
+        self.assertEqual(list(reservas.values_list("unidade_brinquedo__status", flat=True)),
+                         ["em_locacao", "manutencao"])
 
     def test_registrar_retirada_faz_rollback_se_unidade_estiver_inconsistente(self):
         self.autenticar_admin()
@@ -4240,6 +4801,385 @@ class PedidoManualAdminAPITests(APITestCase):
             preco_aluguel=Decimal("100.00"),
             preco_15_dias=Decimal("100.00"),
         )
+
+    def test_salto_manual_sem_aceite_desfaz_reserva_e_preserva_historico(self):
+        Contrato.objects.create(titulo="Contrato", versao="v1", texto="Texto", ativo=True)
+        unidade = UnidadeBrinquedo.objects.create(
+            brinquedo=self.brinquedo, codigo="MANUAL-SALTO",
+            status=UnidadeBrinquedo.Status.DISPONIVEL,
+        )
+        criado = self.client.post(
+            "/api/admin/pedidos/",
+            {
+                "data_inicio": (timezone.localdate() + timedelta(days=5)).isoformat(),
+                "periodo_locacao": "15_dias",
+                "itens": [
+                    {"tipo_item": "brinquedo", "item_id": self.brinquedo.id, "quantidade": 1}
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(criado.status_code, status.HTTP_201_CREATED)
+        pedido = Pedido.objects.get(pk=criado.data["id"])
+        historico = list(pedido.historico.values())
+        for destino in (Pedido.Status.CONFIRMADO, Pedido.Status.EM_LOCACAO, Pedido.Status.RETIRADO):
+            with self.subTest(destino=destino):
+                resposta = self.client.post(
+                    f"/api/admin/pedidos/{pedido.pk}/alterar-status/",
+                    {"status": destino}, format="json",
+                )
+                self.assertEqual(resposta.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn("contrato", resposta.data)
+                pedido.refresh_from_db()
+                unidade.refresh_from_db()
+                self.assertEqual(pedido.status, Pedido.Status.AGUARDANDO_ANALISE)
+                self.assertFalse(hasattr(pedido, "aceite_contrato"))
+                self.assertEqual(list(pedido.historico.values()), historico)
+                self.assertFalse(ReservaUnidade.objects.filter(pedido=pedido).exists())
+                self.assertEqual(unidade.status, UnidadeBrinquedo.Status.DISPONIVEL)
+
+    def test_aceite_whatsapp_auditavel_sem_confirmar(self):
+        contrato = Contrato.objects.create(titulo="Contrato", versao="v1", texto="Texto", ativo=True)
+        pedido = self.client.post("/api/admin/pedidos/", {}, format="json").data
+        url = f"/api/admin/pedidos/{pedido['id']}/"
+        dados = {"aceito": True, "contrato_id": contrato.pk, "contrato_versao": "v1"}
+        vigente = self.client.get("/api/admin/contrato/").data
+        dados["contrato_atualizado_em"] = vigente["atualizado_em"]
+        inicio = timezone.now()
+        resposta = self.client.post(url + "aceite-whatsapp/", dados, format="json")
+        self.assertEqual(resposta.status_code, 201, resposta)
+        detalhe = self.client.get(url).data
+        self.assertEqual(detalhe["status"], Pedido.Status.AGUARDANDO_ANALISE)
+        aceite = detalhe["aceite_contrato"]
+        self.assertEqual(aceite["canal"], "whatsapp")
+        self.assertEqual(aceite["operador"], self.admin.pk)
+        self.assertEqual(aceite["texto_aceito"], "Texto")
+        self.assertEqual(aceite["versao_aceita"], "v1")
+        self.assertTrue(inicio <= parse_datetime(aceite["aceito_em"]) <= timezone.now())
+
+        self.assertEqual(self.client.post(url + "aceite-whatsapp/", dados, format="json").status_code, 400)
+        self.assertEqual(self.client.get(url).data["aceite_contrato"], aceite)
+
+    def test_banco_restringe_canal_e_operador_do_aceite(self):
+        contrato = Contrato.objects.create(titulo="Contrato", versao="v1", texto="Texto", ativo=True)
+        pedido = self.client.post("/api/admin/pedidos/", {}, format="json").data
+        aceite = AceiteContrato.objects.create(
+            pedido_id=pedido["id"], contrato=contrato, aceito_em=timezone.now(),
+            contrato_versao_snapshot="v1", contrato_texto_snapshot="Texto",
+        )
+        self.assertEqual(aceite.canal, "")
+        for canal, operador in (("outro", None), ("whatsapp", None), ("site", self.admin)):
+            with self.subTest(canal=canal), self.assertRaises(IntegrityError), transaction.atomic():
+                AceiteContrato.objects.filter(pk=aceite.pk).update(canal=canal, operador=operador)
+
+    def test_whatsapp_permite_confirmacao_posterior_sem_alterar_aceite(self):
+        self.criar_locacao()
+        Contrato.objects.create(titulo="Contrato", versao="v1", texto="Texto", ativo=True)
+        vigente = self.client.get("/api/admin/contrato/").data
+        dados = {
+            "aceito": True, "contrato_id": vigente["id"], "contrato_versao": vigente["versao"],
+            "contrato_atualizado_em": vigente["atualizado_em"],
+        }
+        sem_csrf = APIClient(enforce_csrf_checks=True)
+        sem_csrf.force_login(self.admin)
+        acao = self.url + "aceite-whatsapp/"
+        self.assertEqual(sem_csrf.post(acao, dados, format="json").status_code, 403)
+        self.assertEqual(self.client.post(acao, dados, format="json").status_code, 201)
+        aceite = self.client.get(self.url).data["aceite_contrato"]
+        resposta = self.client.post(
+            self.url + "alterar-status/", {"status": Pedido.Status.CONFIRMADO}, format="json",
+        )
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        detalhe = self.client.get(self.url).data
+        self.assertEqual(detalhe["status"], Pedido.Status.CONFIRMADO)
+        self.assertEqual(detalhe["aceite_contrato"], aceite)
+
+    def test_whatsapp_exige_admin_declaracao_e_versao_vigente(self):
+        pedido = self.client.post("/api/admin/pedidos/", {}, format="json").data
+        url = f"/api/admin/pedidos/{pedido['id']}/"
+        acao = url + "aceite-whatsapp/"
+        dados = {
+            "aceito": True, "contrato_id": 1, "contrato_versao": "v1",
+            "contrato_atualizado_em": timezone.now().isoformat(),
+        }
+        self.assertEqual(self.client.post(acao, dados, format="json").status_code, 400)
+        contrato = Contrato.objects.create(titulo="Contrato", versao="v1", texto="Texto", ativo=True)
+        dados["contrato_id"] = contrato.pk
+        dados["contrato_atualizado_em"] = contrato.atualizado_em.isoformat()
+        for invalido in (
+            {"aceito": False}, {"contrato_id": contrato.pk + 1}, {"contrato_versao": "v0"},
+            {"operador": 123}, {"canal": "site"}, {"aceito_em": "2020-01-01"},
+        ):
+            with self.subTest(invalido=invalido):
+                self.assertEqual(self.client.post(acao, dados | invalido, format="json").status_code, 400)
+        for campo in dados:
+            parcial = dados.copy()
+            del parcial[campo]
+            self.assertEqual(self.client.post(acao, parcial, format="json").status_code, 400)
+        for usuario in (None, get_user_model().objects.create_user(username="cliente-comum")):
+            self.client.force_authenticate(usuario)
+            self.assertIn(self.client.post(acao, dados, format="json").status_code, (401, 403))
+        self.client.force_authenticate(self.admin)
+        contrato.texto = "Texto alterado na mesma versao"
+        contrato.save()
+        self.assertEqual(self.client.post(acao, dados, format="json").status_code, 400)
+        self.assertIsNone(self.client.get(url).data["aceite_contrato"])
+
+    def criar_locacao(self):
+        self.brinquedo.preco_3_dias = Decimal("60.00")
+        self.brinquedo.preco_30_dias = Decimal("180.00")
+        self.brinquedo.save()
+        unidade = UnidadeBrinquedo.objects.create(
+            brinquedo=self.brinquedo, codigo="MANUAL-30",
+            status=UnidadeBrinquedo.Status.DISPONIVEL,
+        )
+        self.formulario = {
+            "nome": "Ana", "telefone": "1111", "email": "", "observacoes": "",
+            "data_inicio": "2030-01-01", "periodo_locacao": "30_dias",
+            "cep": "", "numero": "", "complemento": "",
+            "itens": [{
+                "tipo_item": "brinquedo", "item_id": self.brinquedo.id,
+                "quantidade": 1, "unidade_ids": [unidade.id],
+            }],
+        }
+        criado = self.client.post("/api/admin/pedidos/", self.formulario, format="json")
+        self.assertEqual(criado.status_code, 201, criado.data)
+        self.url = f"/api/admin/pedidos/{criado.data['id']}/"
+        self.formulario.update(cep="01001000", numero="3")
+        Pedido.objects.filter(pk=criado.data["id"]).update(
+            endereco_entrega_snapshot={"cep": "01001000", "numero": "3", "bairro": "Centro"},
+            taxa_entrega_retirada_snapshot=Decimal("20.00"),
+            total_estimado_snapshot=Decimal("200.00"),
+        )
+        self.brinquedo.preco_30_dias = Decimal("210.00")
+        self.brinquedo.save()
+        return self.client.get(self.url).json()
+
+    def test_frete_manual_nao_sobrescreve_endereco_alterado_durante_consulta(self):
+        antes = self.criar_locacao()
+
+        def buscar(cep):
+            Pedido.objects.filter(pk=antes["id"]).update(
+                endereco_entrega_snapshot={"cep": "01001000", "numero": "99"},
+            )
+            return {"cep": cep, "logradouro": "Rua A", "bairro": "Centro",
+                    "cidade": "Cidade", "uf": "SP"}
+
+        with patch("entregas.providers.CepProvider.buscar", side_effect=buscar):
+            resposta = self.client.patch(self.url, {
+                "modo": "manual", "complemento": "Casa",
+            }, format="json")
+        self.assertEqual(resposta.status_code, 400)
+        self.assertEqual(self.client.get(self.url).data["endereco_entrega"]["numero"], "99")
+
+    def test_inicio_desloca_fim_sem_recotar(self):
+        antes = self.criar_locacao()
+        resposta = self.client.patch(self.url, {
+            "modo": "manual", "data_inicio": "2030-02-01",
+        }, format="json")
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        depois = self.client.get(self.url).json()
+        self.assertEqual(depois["data_fim_locacao"], "2030-03-03")
+        for campo in ("itens", "valores", "endereco_entrega"):
+            self.assertEqual(depois[campo], antes[campo])
+
+    @patch("entregas.providers.CepProvider.buscar", return_value={
+        "cep": "01001000", "logradouro": "Rua A", "bairro": "Centro",
+        "cidade": "Cidade", "uf": "SP",
+    })
+    def test_endereco_parcial_recota_so_frete_e_aceita_taxa_nula(self, buscar):
+        antes = self.criar_locacao()
+        resposta = self.client.patch(self.url, {
+            "modo": "manual", "numero": "8", "frete": "999.00",
+        }, format="json")
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        depois = self.client.get(self.url).json()
+        self.assertEqual(depois["itens"], antes["itens"])
+        self.assertEqual(depois["endereco_entrega"]["cep"], "01001000")
+        self.assertEqual(depois["endereco_entrega"]["numero"], "8")
+        self.assertIsNone(depois["valores"]["taxa_entrega_retirada_snapshot"])
+        self.assertEqual(depois["valores"]["total_estimado_snapshot"], "180.00")
+
+        RegraFreteBairro.objects.create(
+            uf="SP", cidade="Cidade", bairro="Centro", valor_taxa=Decimal("31.50"),
+        )
+        resposta = self.client.patch(self.url, {
+            "modo": "manual", "complemento": "Casa", "frete": "999.00",
+        }, format="json")
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        depois = self.client.get(self.url).json()
+        self.assertEqual(depois["itens"], antes["itens"])
+        self.assertEqual(depois["valores"]["total_estimado_snapshot"], "211.50")
+
+    def test_prazo_recota_itens_omitidos_pelo_catalogo(self):
+        antes = self.criar_locacao()
+        resposta = self.client.patch(self.url, {
+            "modo": "manual", "periodo_locacao": "3_dias", "total": "1.00",
+        }, format="json")
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        depois = self.client.get(self.url).json()
+        self.assertEqual(depois["data_fim_locacao"], "2030-01-04")
+        self.assertEqual(depois["valores"]["total_estimado_snapshot"], "80.00")
+        self.assertEqual(depois["itens"][0]["resumo_composicao"],
+                         antes["itens"][0]["resumo_composicao"])
+
+    def test_indisponibilidade_desfaz_edicao_inteira(self):
+        antes = self.criar_locacao()
+        for alteracao in [
+            {"itens": [{"tipo_item": "brinquedo", "item_id": self.brinquedo.id,
+                        "quantidade": 2}]},
+            {"data_inicio": "2030-02-01"},
+        ]:
+            if "data_inicio" in alteracao:
+                UnidadeBrinquedo.objects.update(status=UnidadeBrinquedo.Status.MANUTENCAO)
+                antes = self.client.get(self.url).json()
+            resposta = self.client.patch(self.url, {
+                "modo": "manual", "telefone": "9999", **alteracao,
+            }, format="json")
+            self.assertEqual(resposta.status_code, 400)
+            self.assertEqual(self.client.get(self.url).json(), antes)
+
+    def test_remocao_exige_intencao_e_preserva_cadastro_na_falha(self):
+        antes = self.criar_locacao()
+        for alteracao in ({"itens": []}, {"data_inicio": None}):
+            resposta = self.client.patch(self.url, {
+                "modo": "manual", "telefone": "9999", **alteracao,
+            }, format="json")
+            self.assertEqual(resposta.status_code, 400)
+            self.assertEqual(self.client.get(self.url).json(), antes)
+        resposta = self.client.patch(self.url, {
+            "modo": "manual", "itens": [], "confirmar_remocao_itens": True,
+        }, format="json")
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        depois = self.client.get(self.url).json()
+        self.assertEqual(depois["itens"], [])
+        self.assertEqual(depois["valores"]["total_estimado_snapshot"], "20.00")
+
+    def test_remover_prazo_explicito_preserva_preco_e_exige_prazo_para_mudar_inicio(self):
+        antes = self.criar_locacao()
+        resposta = self.client.patch(self.url, {
+            "modo": "manual", "periodo_locacao": None, "remover_periodo": True,
+        }, format="json")
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        depois = self.client.get(self.url).json()
+        self.assertIsNone(depois["periodo_locacao"])
+        self.assertIsNone(depois["data_fim_locacao"])
+        self.assertEqual(depois["valores"], antes["valores"])
+        self.assertEqual(depois["itens"], antes["itens"])
+        resposta = self.client.patch(self.url, {
+            "modo": "manual", "telefone": "9999", "data_inicio": "2030-02-01",
+        }, format="json")
+        self.assertEqual(resposta.status_code, 400)
+        self.assertEqual(self.client.get(self.url).json(), depois)
+
+    def test_adicionar_item_cota_apenas_a_nova_linha(self):
+        antes = self.criar_locacao()
+        UnidadeBrinquedo.objects.create(
+            brinquedo=self.brinquedo, codigo="MANUAL-EXTRA",
+            status=UnidadeBrinquedo.Status.DISPONIVEL,
+        )
+        resposta = self.client.patch(self.url, {
+            "modo": "manual", "itens": [
+                *self.formulario["itens"],
+                {"tipo_item": "brinquedo", "item_id": self.brinquedo.id,
+                 "quantidade": 1, "preco_unitario_snapshot": "1.00"},
+            ],
+        }, format="json")
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        depois = self.client.get(self.url).json()
+        self.assertIn(antes["itens"][0], depois["itens"])
+        self.assertEqual(depois["valores"]["total_estimado_snapshot"], "410.00")
+        self.assertEqual(depois["data_fim_locacao"], "2030-01-31")
+        self.assertEqual(depois["reservas"], [])
+
+
+    def test_resumo_de_pedido_antigo_com_taxa_calculada_nula(self):
+        antes = self.criar_locacao()
+        Pedido.objects.filter(pk=antes["id"]).update(
+            taxa_entrega_status_snapshot=Pedido.StatusTaxaEntrega.CALCULADA,
+            taxa_entrega_retirada_snapshot=None,
+        )
+        resposta = self.client.post(
+            self.url + "alterar-status/", {"status": Pedido.Status.RESERVADO}, format="json"
+        )
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        self.assertIn("a confirmar", resposta.data["whatsapp_resumo"])
+
+    def test_prazo_sem_preco_desfaz_telefone_e_itens(self):
+        antes = self.criar_locacao()
+        resposta = self.client.patch(self.url, {
+            "modo": "manual", "telefone": "9999", "periodo_locacao": "diaria",
+        }, format="json")
+        self.assertEqual(resposta.status_code, 400)
+        self.assertEqual(self.client.get(self.url).json(), antes)
+
+    def test_corrigir_telefone_no_formulario_preserva_locacao(self):
+        antes = self.criar_locacao()
+        resposta = self.client.patch(
+            self.url, {**self.formulario, "modo": "manual", "telefone": "2222"}, format="json"
+        )
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        depois = self.client.get(self.url).json()
+        self.assertEqual(depois["cliente_snapshot"]["telefone"], "2222")
+        self.assertEqual(depois["valores"]["subtotal_itens_snapshot"], "180.00")
+        self.assertEqual(depois["valores"]["total_estimado_snapshot"], "200.00")
+        for campo in ("itens", "valores", "endereco_entrega", "data_inicio_locacao", "data_fim_locacao"):
+            self.assertEqual(depois[campo], antes[campo])
+        self.assertEqual(antes["periodo_locacao"], "30_dias")
+
+    def test_patch_parcial_limpa_nome_e_preserva_campos_omitidos(self):
+        antes = self.criar_locacao()
+        resposta = self.client.patch(
+            self.url, {"modo": "manual", "nome": ""}, format="json"
+        )
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        depois = self.client.get(self.url).json()
+        self.assertEqual(depois["cliente_snapshot"]["nome"], "")
+        self.assertEqual(depois["cliente_snapshot"]["telefone"], "1111")
+        for campo in ("itens", "valores", "endereco_entrega", "data_inicio_locacao", "data_fim_locacao"):
+            self.assertEqual(depois[campo], antes[campo])
+
+    def test_formulario_antigo_com_periodo_nulo_preserva_prazo_e_itens(self):
+        antes = self.criar_locacao()
+        resposta = self.client.patch(
+            self.url,
+            {**self.formulario, "modo": "manual", "periodo_locacao": None, "telefone": "3333"},
+            format="json",
+        )
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        depois = self.client.get(self.url).json()
+        self.assertEqual(depois["cliente_snapshot"]["telefone"], "3333")
+        self.assertEqual(depois["periodo_locacao"], "30_dias")
+        self.assertEqual(depois["data_fim_locacao"], "2030-01-31")
+        self.assertEqual(depois["itens"], antes["itens"])
+        self.assertEqual(depois["valores"], antes["valores"])
+
+    def test_edicao_sem_prazo_unico_nao_inventa_periodo(self):
+        for periodos in ([], [None], ["legado"], ["15_dias", "30_dias"]):
+            with self.subTest(periodos=periodos):
+                criado = self.client.post("/api/admin/pedidos/", {
+                    "itens": [
+                        {"tipo_item": "brinquedo", "item_id": self.brinquedo.id}
+                        for _ in periodos
+                    ],
+                }, format="json")
+                pedido = Pedido.objects.get(pk=criado.data["id"])
+                for item, tipo in zip(pedido.itens.all(), periodos):
+                    item.snapshot["periodo_locacao"] = {"tipo": tipo} if tipo else None
+                    if tipo == "legado":
+                        item.snapshot["periodo_locacao"] = "mensal"
+                    item.save()
+                url = f"/api/admin/pedidos/{pedido.id}/"
+                antes = self.client.get(url).json()
+                self.assertIsNone(antes["periodo_locacao"])
+                resposta = self.client.patch(
+                    url, {"modo": "manual", "telefone": "4444"}, format="json"
+                )
+                self.assertEqual(resposta.status_code, 200, resposta.data)
+                depois = self.client.get(url).json()
+                self.assertIsNone(depois["periodo_locacao"])
+                self.assertEqual(depois["itens"], antes["itens"])
+                self.assertIsNone(depois["data_fim_locacao"])
 
     def test_admin_cria_pedido_totalmente_opcional(self):
         response = self.client.post("/api/admin/pedidos/", {}, format="json")

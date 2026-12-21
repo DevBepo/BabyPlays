@@ -12,6 +12,7 @@ import type {
   AdminAgendaEvent,
   AdminAgendaEventType,
   AdminAgendaResponse,
+  AdminAgendaStatusFilter,
   AdminAgendaTypeFilter,
 } from "@/types/adminAgenda";
 
@@ -23,6 +24,19 @@ const eventTypeOptions: Array<{ value: AdminAgendaTypeFilter; label: string }> =
   { value: "retirada", label: "Retirada" },
   { value: "contrato_pendente", label: "Contrato pendente" },
   { value: "locacao_em_andamento", label: "Locação em andamento" },
+];
+
+const statusFilterOptions: Array<{
+  value: AdminAgendaStatusFilter;
+  label: string;
+}> = [
+  { value: "todos", label: "Todos os status" },
+  { value: "aguardando_analise", label: "Aguardando análise" },
+  { value: "reservado", label: "Reservado" },
+  { value: "confirmado", label: "Confirmado" },
+  { value: "em_locacao", label: "Em locação" },
+  { value: "retirado", label: "Retirado" },
+  { value: "cancelado", label: "Cancelado" },
 ];
 
 const eventTypeLabels: Record<AdminAgendaEventType, string> = {
@@ -487,6 +501,7 @@ export default function AdminAgendaPage() {
   const [referenceDate, setReferenceDate] = useState(() => normalizeDate(new Date()));
   const [viewMode, setViewMode] = useState<"semana" | "mes">("semana");
   const [typeFilter, setTypeFilter] = useState<AdminAgendaTypeFilter>("todos");
+  const [statusFilter, setStatusFilter] = useState<AdminAgendaStatusFilter>("todos");
   const [agenda, setAgenda] = useState<AdminAgendaResponse | null>(null);
   const [selectedEvent, setSelectedEvent] = useState<AdminAgendaEvent | null>(null);
   const [loading, setLoading] = useState(true);
@@ -552,6 +567,7 @@ export default function AdminAgendaPage() {
           inicio: formatApiDate(apiStart),
           fim: formatApiDate(apiEnd),
           tipo: typeFilter,
+          status: statusFilter === "todos" ? undefined : statusFilter,
         });
 
         if (!active) {
@@ -585,7 +601,7 @@ export default function AdminAgendaPage() {
     return () => {
       active = false;
     };
-  }, [typeFilter, apiStart, apiEnd, reloadToken]);
+  }, [typeFilter, statusFilter, apiStart, apiEnd, reloadToken]);
 
   function openSchedule(
     pedidoId: number,
@@ -698,8 +714,13 @@ export default function AdminAgendaPage() {
                 Mês
               </button>
             </div>
-            <div className="w-full lg:w-80">
-              <Select aria-label="Tipo" options={eventTypeOptions} value={typeFilter} onChange={(e) => setTypeFilter(e.target.value as AdminAgendaTypeFilter)} className="h-10 w-full" />
+            <div className="flex w-full flex-col gap-2 sm:flex-row lg:w-auto">
+              <div className="w-full lg:w-64">
+                <Select aria-label="Tipo" options={eventTypeOptions} value={typeFilter} onChange={(e) => setTypeFilter(e.target.value as AdminAgendaTypeFilter)} className="h-10 w-full" />
+              </div>
+              <div className="w-full lg:w-48">
+                <Select aria-label="Status" options={statusFilterOptions} value={statusFilter} onChange={(e) => setStatusFilter(e.target.value as AdminAgendaStatusFilter)} className="h-10 w-full" />
+              </div>
             </div>
           </div>
         </div>
@@ -737,7 +758,9 @@ export default function AdminAgendaPage() {
           <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <h2 className="text-sm font-bold text-zinc-900">Pedidos aguardando agendamento</h2>
-              <p className="text-xs text-zinc-600">Estes pedidos chegaram pelo site, mas ainda não receberam as datas da locação.</p>
+              <p className="text-xs text-zinc-600">
+                Estes pedidos estão com o período de locação incompleto. A lista considera todos os períodos e tipos de evento, respeita o filtro de status e oculta pedidos que já aparecem no calendário com os filtros atuais.
+              </p>
             </div>
             <span className="mt-2 rounded-full bg-amber-100 px-2.5 py-1 text-xs font-bold text-amber-800 sm:mt-0">
               {agenda.resumo.sem_data} pendente(s)

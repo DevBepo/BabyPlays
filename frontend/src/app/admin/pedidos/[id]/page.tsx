@@ -3,6 +3,7 @@
 import { useParams, useRouter } from "next/navigation";
 import { type FormEvent, useEffect, useMemo, useState } from "react";
 
+import { AceiteWhatsApp } from "@/components/admin/AceiteWhatsApp";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
@@ -16,6 +17,7 @@ import {
   atualizarDatasAdminPedido,
   renovarAdminPedido,
   alterarStatusAdminPedido,
+  confirmarAlteracaoStatus,
   excluirAdminPedido,
 } from "@/services/adminPedidos";
 import type { ApiError, ApiErrorData } from "@/types/api";
@@ -412,15 +414,17 @@ export default function DetalhePedidoPage() {
   }
 
   async function handleAlterarStatus(status: string) {
-    if (!pedidoId || !status || !window.confirm(`Alterar o pedido para ${status}?`)) return;
-    await recarregarApos(() => alterarStatusAdminPedido(pedidoId, status), "Status atualizado com sucesso.");
+    if (!pedidoId || !pedido || !status) return;
+    const dados = confirmarAlteracaoStatus(pedido.status, status, (texto) => window.confirm(texto));
+    if (!dados) return;
+    await recarregarApos(() => alterarStatusAdminPedido(pedidoId, dados), "Status atualizado com sucesso.");
   }
 
   async function handleDelete() {
     if (!pedidoId || !pedido) return;
     if (
       !window.confirm(
-        `Excluir o pedido #${pedido.id} da operação? Ele será cancelado e removido das telas operacionais, preservando contrato e histórico.`,
+        `Excluir o pedido #${pedido.id} da operação? Ele será cancelado e removido das telas operacionais, preservando contrato e histórico.${pedido.status === "em_locacao" ? " As unidades irão para standby." : ""}`,
       )
     ) return;
 
@@ -717,7 +721,11 @@ export default function DetalhePedidoPage() {
                   <Field label="Contrato" value={`#${pedido.aceite_contrato.contrato}`} />
                   <Field label="Titulo aceito" value={pedido.aceite_contrato.titulo_aceito} />
                   <Field label="Versao aceita" value={pedido.aceite_contrato.versao_aceita} />
-                  <Field label="Aceito em" value={formatDateTime(pedido.aceite_contrato.aceito_em)} />
+                  <Field label="Canal" value={pedido.aceite_contrato.canal || "Não informado"} />
+                  {pedido.aceite_contrato.operador && (
+                    <Field label="Operador" value={`#${pedido.aceite_contrato.operador}`} />
+                  )}
+                  <Field label="Registrado em" value={formatDateTime(pedido.aceite_contrato.aceito_em)} />
                   <Field label="Nome no aceite" value={pedido.aceite_contrato.nome_cliente_snapshot} />
                   <Field label="E-mail no aceite" value={pedido.aceite_contrato.email_cliente_snapshot} />
                   <details className="sm:col-span-2 rounded-xl border border-zinc-200 bg-zinc-50 p-4">
@@ -729,6 +737,15 @@ export default function DetalhePedidoPage() {
                     </div>
                   </details>
                 </div>
+              ) : pedido.status === "aguardando_analise" || pedido.status === "reservado" ? (
+                <AceiteWhatsApp
+                  key={pedido.id}
+                  pedidoId={pedido.id}
+                  onRegistrado={async () => {
+                    setPedido(await obterAdminPedido(pedido.id));
+                    setSuccessMessage("Aceite registrado. O status do pedido foi mantido.");
+                  }}
+                />
               ) : (
                 <p className="text-sm text-zinc-500">Nenhum aceite de contrato registrado.</p>
               )}

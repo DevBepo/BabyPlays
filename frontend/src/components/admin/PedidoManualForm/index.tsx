@@ -48,7 +48,9 @@ export function PedidoManualForm({ pedido }: Props) {
   const [telefone, setTelefone] = useState(pedido?.cliente_snapshot.telefone ?? "");
   const [email, setEmail] = useState(pedido?.cliente_snapshot.email ?? "");
   const [dataInicio, setDataInicio] = useState(pedido?.data_inicio_locacao ?? "");
-  const [periodo, setPeriodo] = useState<AdminPedidoManualPayload["periodo_locacao"]>(null);
+  const [periodo, setPeriodo] = useState<AdminPedidoManualPayload["periodo_locacao"]>(
+    pedido?.periodo_locacao ?? null,
+  );
   const [cep, setCep] = useState(pedido?.endereco_entrega.cep ?? "");
   const [numero, setNumero] = useState(pedido?.endereco_entrega.numero ?? "");
   const [complemento, setComplemento] = useState(
@@ -136,12 +138,19 @@ export function PedidoManualForm({ pedido }: Props) {
 
   async function salvar(event: FormEvent) {
     event.preventDefault();
+    if (pedido && itens.some((item) => !item.item_id)) {
+      setErro("Selecione um produto ou remova a linha antes de salvar.");
+      return;
+    }
     setSalvando(true);
     setErro(null);
     const payload: AdminPedidoManualPayload = {
       nome,
       telefone,
       email,
+      ...(pedido?.data_inicio_locacao && !dataInicio && { remover_inicio: true }),
+      ...(pedido?.periodo_locacao && !periodo && { remover_periodo: true }),
+      ...(pedido && itens.length < pedido.itens.length && { confirmar_remocao_itens: true }),
       data_inicio: dataInicio || null,
       periodo_locacao: periodo || null,
       cep,

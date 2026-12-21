@@ -1,4 +1,11 @@
-import { apiDelete, apiGet, apiPatch, apiPost } from "@/lib/api";
+import {
+  apiDelete,
+  apiGet,
+  apiPatch,
+  apiPost,
+  normalizeApiError,
+  parseResponseBody,
+} from "@/lib/api";
 import type {
   BrinquedoCatalogo,
   CategoriaCatalogo,
@@ -112,7 +119,7 @@ export type CriarBrinquedoPayload = {
 
 export type AtualizarBrinquedoPayload = Partial<CriarBrinquedoPayload>;
 
-type UploadImagemBrinquedoResponse = {
+export type UploadImagemBrinquedoResponse = {
   mensagem: string;
   id: number;
   url: string;
@@ -228,7 +235,10 @@ export async function uploadImagensBrinquedo(
     body: formData,
   });
 
-  if (!response.ok) throw new Error("Falha ao enviar a imagem.");
+  if (!response.ok) {
+    const data = await parseResponseBody(response);
+    throw normalizeApiError(response.status, data);
+  }
   return response.json() as Promise<UploadImagemBrinquedoResponse>;
 }
 

@@ -24,7 +24,7 @@ function buildApiUrl(path: string): string {
   return new URL(path, getApiBaseUrl()).toString();
 }
 
-async function parseResponseBody(response: Response): Promise<ApiErrorData> {
+export async function parseResponseBody(response: Response): Promise<ApiErrorData> {
   if (response.status === 204) {
     return undefined;
   }
@@ -123,7 +123,7 @@ function getDefaultErrorMessage(status: number): string {
   return "Nao foi possivel concluir a requisicao.";
 }
 
-function normalizeApiError(status: number, data: ApiErrorData): ApiError {
+export function normalizeApiError(status: number, data: ApiErrorData): ApiError {
   const fieldErrors = status === 400 ? extractFieldErrors(data) : undefined;
   const message = getMessageFromData(data) ?? getDefaultErrorMessage(status);
 
