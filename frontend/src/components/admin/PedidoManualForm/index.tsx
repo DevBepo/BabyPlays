@@ -48,7 +48,9 @@ export function PedidoManualForm({ pedido }: Props) {
   const [telefone, setTelefone] = useState(pedido?.cliente_snapshot.telefone ?? "");
   const [email, setEmail] = useState(pedido?.cliente_snapshot.email ?? "");
   const [dataInicio, setDataInicio] = useState(pedido?.data_inicio_locacao ?? "");
-  const [periodo, setPeriodo] = useState<AdminPedidoManualPayload["periodo_locacao"]>(null);
+  const [periodo, setPeriodo] = useState<AdminPedidoManualPayload["periodo_locacao"]>(
+    pedido?.periodo_locacao ?? null,
+  );
   const [cep, setCep] = useState(pedido?.endereco_entrega.cep ?? "");
   const [numero, setNumero] = useState(pedido?.endereco_entrega.numero ?? "");
   const [complemento, setComplemento] = useState(

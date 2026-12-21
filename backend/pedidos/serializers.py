@@ -567,6 +567,11 @@ class AdminDashboardResponseSerializer(serializers.Serializer):
 
 
 class PedidoAdminDetailSerializer(serializers.ModelSerializer):
+    periodo_locacao = serializers.SerializerMethodField()
+
+    def get_periodo_locacao(self, obj):
+        return PedidoService.periodo_registrado(obj.itens.all())
+
     cliente = ClientePedidoAdminResumoSerializer(read_only=True)
     usuario = UsuarioAdminResumoSerializer(read_only=True)
     confirmado_por = UsuarioAdminResumoSerializer(read_only=True)
@@ -590,6 +595,7 @@ class PedidoAdminDetailSerializer(serializers.ModelSerializer):
             "usuario",
             "cliente",
             "cliente_snapshot",
+            "periodo_locacao",
             "data_evento_pretendida",
             "data_inicio_locacao",
             "data_fim_locacao",
