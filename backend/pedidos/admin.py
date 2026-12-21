@@ -405,6 +405,8 @@ class AceiteContratoAdmin(admin.ModelAdmin):
         "ip",
     )
     readonly_fields = (
+        "canal",
+        "operador",
         "pedido",
         "contrato",
         "contrato_versao_snapshot",
@@ -438,7 +440,7 @@ class AceiteContratoAdmin(admin.ModelAdmin):
         (
             "Auditoria",
             {
-                "fields": ("aceito_em", "ip", "user_agent"),
+                "fields": ("canal", "operador", "aceito_em", "ip", "user_agent"),
             },
         ),
     )

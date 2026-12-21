@@ -474,6 +474,8 @@ class AceiteContratoAdminSerializer(serializers.ModelSerializer):
     class Meta:
         model = AceiteContrato
         fields = (
+            "canal",
+            "operador",
             "id",
             "contrato",
             "versao_aceita",
@@ -868,6 +870,9 @@ class AceitarContratoSerializer(serializers.Serializer):
     contrato_versao = serializers.CharField(max_length=50, trim_whitespace=True)
 
     campos_proibidos = {
+        "canal",
+        "operador",
+        "operador_id",
         "contrato_texto_snapshot",
         "contrato_versao_snapshot",
         "nome_cliente_snapshot",
@@ -899,6 +904,10 @@ class AceitarContratoSerializer(serializers.Serializer):
             )
 
         return attrs
+
+
+class AceiteWhatsAppSerializer(AceitarContratoSerializer):
+    contrato_atualizado_em = serializers.DateTimeField()
 
 
 class AceiteContratoSerializer(serializers.ModelSerializer):

@@ -6,6 +6,7 @@ from django.db import IntegrityError, transaction
 from django.utils import timezone
 from datetime import datetime, time, timedelta
 from decimal import Decimal
+from django.utils.dateparse import parse_datetime
 from unittest.mock import patch
 from rest_framework import status
 from rest_framework.test import APIClient, APITestCase
@@ -1600,6 +1601,8 @@ class CarrinhoAPITests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
         pedido = Pedido.objects.get()
         aceite = pedido.aceite_contrato
+        self.assertEqual(aceite.canal, "site")
+        self.assertIsNone(aceite.operador)
         self.assertEqual(aceite.contrato, contrato)
         self.assertEqual(aceite.contrato_titulo_snapshot, contrato.titulo)
         self.assertEqual(aceite.contrato_versao_snapshot, contrato.versao)
@@ -4423,6 +4426,81 @@ class PedidoManualAdminAPITests(APITestCase):
                 self.assertEqual(list(pedido.historico.values()), historico)
                 self.assertFalse(ReservaUnidade.objects.filter(pedido=pedido).exists())
                 self.assertEqual(unidade.status, UnidadeBrinquedo.Status.DISPONIVEL)
+
+    def test_aceite_whatsapp_auditavel_sem_confirmar(self):
+        contrato = Contrato.objects.create(titulo="Contrato", versao="v1", texto="Texto", ativo=True)
+        pedido = self.client.post("/api/admin/pedidos/", {}, format="json").data
+        url = f"/api/admin/pedidos/{pedido['id']}/"
+        dados = {"aceito": True, "contrato_id": contrato.pk, "contrato_versao": "v1"}
+        vigente = self.client.get("/api/admin/contrato/").data
+        dados["contrato_atualizado_em"] = vigente["atualizado_em"]
+        inicio = timezone.now()
+        resposta = self.client.post(url + "aceite-whatsapp/", dados, format="json")
+        self.assertEqual(resposta.status_code, 201, resposta)
+        detalhe = self.client.get(url).data
+        self.assertEqual(detalhe["status"], Pedido.Status.AGUARDANDO_ANALISE)
+        aceite = detalhe["aceite_contrato"]
+        self.assertEqual(aceite["canal"], "whatsapp")
+        self.assertEqual(aceite["operador"], self.admin.pk)
+        self.assertEqual(aceite["texto_aceito"], "Texto")
+        self.assertEqual(aceite["versao_aceita"], "v1")
+        self.assertTrue(inicio <= parse_datetime(aceite["aceito_em"]) <= timezone.now())
+
+        self.assertEqual(self.client.post(url + "aceite-whatsapp/", dados, format="json").status_code, 400)
+        self.assertEqual(self.client.get(url).data["aceite_contrato"], aceite)
+
+    def test_whatsapp_permite_confirmacao_posterior_sem_alterar_aceite(self):
+        self.criar_locacao()
+        Contrato.objects.create(titulo="Contrato", versao="v1", texto="Texto", ativo=True)
+        vigente = self.client.get("/api/admin/contrato/").data
+        dados = {
+            "aceito": True, "contrato_id": vigente["id"], "contrato_versao": vigente["versao"],
+            "contrato_atualizado_em": vigente["atualizado_em"],
+        }
+        sem_csrf = APIClient(enforce_csrf_checks=True)
+        sem_csrf.force_login(self.admin)
+        acao = self.url + "aceite-whatsapp/"
+        self.assertEqual(sem_csrf.post(acao, dados, format="json").status_code, 403)
+        self.assertEqual(self.client.post(acao, dados, format="json").status_code, 201)
+        aceite = self.client.get(self.url).data["aceite_contrato"]
+        resposta = self.client.post(
+            self.url + "alterar-status/", {"status": Pedido.Status.CONFIRMADO}, format="json",
+        )
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        detalhe = self.client.get(self.url).data
+        self.assertEqual(detalhe["status"], Pedido.Status.CONFIRMADO)
+        self.assertEqual(detalhe["aceite_contrato"], aceite)
+
+    def test_whatsapp_exige_admin_declaracao_e_versao_vigente(self):
+        pedido = self.client.post("/api/admin/pedidos/", {}, format="json").data
+        url = f"/api/admin/pedidos/{pedido['id']}/"
+        acao = url + "aceite-whatsapp/"
+        dados = {
+            "aceito": True, "contrato_id": 1, "contrato_versao": "v1",
+            "contrato_atualizado_em": timezone.now().isoformat(),
+        }
+        self.assertEqual(self.client.post(acao, dados, format="json").status_code, 400)
+        contrato = Contrato.objects.create(titulo="Contrato", versao="v1", texto="Texto", ativo=True)
+        dados["contrato_id"] = contrato.pk
+        dados["contrato_atualizado_em"] = contrato.atualizado_em.isoformat()
+        for invalido in (
+            {"aceito": False}, {"contrato_id": contrato.pk + 1}, {"contrato_versao": "v0"},
+            {"operador": 123}, {"canal": "site"}, {"aceito_em": "2020-01-01"},
+        ):
+            with self.subTest(invalido=invalido):
+                self.assertEqual(self.client.post(acao, dados | invalido, format="json").status_code, 400)
+        for campo in dados:
+            parcial = dados.copy()
+            del parcial[campo]
+            self.assertEqual(self.client.post(acao, parcial, format="json").status_code, 400)
+        for usuario in (None, get_user_model().objects.create_user(username="cliente-comum")):
+            self.client.force_authenticate(usuario)
+            self.assertIn(self.client.post(acao, dados, format="json").status_code, (401, 403))
+        self.client.force_authenticate(self.admin)
+        contrato.texto = "Texto alterado na mesma versao"
+        contrato.save()
+        self.assertEqual(self.client.post(acao, dados, format="json").status_code, 400)
+        self.assertIsNone(self.client.get(url).data["aceite_contrato"])
 
     def criar_locacao(self):
         self.brinquedo.preco_3_dias = Decimal("60.00")

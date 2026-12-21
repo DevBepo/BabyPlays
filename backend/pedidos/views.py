@@ -1,3 +1,4 @@
+from django.db import transaction
 from django.db.models import Count, Exists, OuterRef, Q
 from django.shortcuts import get_object_or_404
 from django.utils.dateparse import parse_date
@@ -12,6 +13,7 @@ from .models import AceiteContrato, Contrato, ItemCarrinho, Pedido, ReservaUnida
 from .serializers import (
     AceitarContratoSerializer,
     AceiteContratoSerializer,
+    AceiteWhatsAppSerializer,
     AdicionarItemCarrinhoSerializer,
     AdminAgendaQuerySerializer,
     AdminAgendaResponseSerializer,
@@ -463,8 +465,9 @@ class AdminContratoView(APIView):
     def patch(self, request):
         return self.salvar(request, partial=True)
 
+    @transaction.atomic
     def salvar(self, request, partial):
-        contrato = self.get_contrato()
+        contrato = Contrato.objects.select_for_update().filter(ativo=True).first()
         serializer = AdminContratoSerializer(
             contrato,
             data=request.data,
@@ -528,6 +531,16 @@ class AdminReservarUnidadesPedidoView(APIView):
         pedido = get_object_or_404(Pedido, id=pedido_id)
         resultado = ReservaPedidoService.reservar_unidades(pedido)
         return Response(ReservaPedidoResultadoSerializer(resultado).data)
+
+
+class AdminAceiteWhatsAppView(APIView):
+    permission_classes = [IsAdminUser]
+
+    def post(self, request, pedido_id):
+        serializer = AceiteWhatsAppSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        ContratoService.registrar_aceite_whatsapp(request, pedido_id, serializer.validated_data)
+        return Response(status=status.HTTP_201_CREATED)
 
 
 class AdminConfirmarPedidoView(APIView):

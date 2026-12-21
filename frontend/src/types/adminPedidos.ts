@@ -80,6 +80,8 @@ export type AdminPedidoItem = {
 };
 
 export type AdminPedidoAceiteContrato = {
+  canal: string;
+  operador: number | null;
   id: number;
   contrato: number;
   versao_aceita: string;

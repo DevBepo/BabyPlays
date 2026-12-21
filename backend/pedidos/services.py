@@ -1069,8 +1069,10 @@ class ContratoService:
         return request.META.get("HTTP_USER_AGENT", "")
 
     @staticmethod
-    def registrar_aceite_do_pedido(pedido, contrato, request=None):
+    def registrar_aceite_do_pedido(pedido, contrato, request=None, *, operador=None):
         aceite = AceiteContrato(
+            canal="whatsapp" if operador else "site",
+            operador=operador,
             pedido=pedido,
             contrato=contrato,
             contrato_versao_snapshot=contrato.versao,
@@ -1085,6 +1087,26 @@ class ContratoService:
         aceite.full_clean()
         aceite.save()
         return aceite
+
+    @staticmethod
+    @transaction.atomic
+    def registrar_aceite_whatsapp(request, pedido_id, dados):
+        pedido = Pedido.objects.select_for_update().filter(pk=pedido_id).first()
+        if not pedido:
+            raise Http404("Pedido nao encontrado.")
+        if hasattr(pedido, "aceite_contrato"):
+            raise serializers.ValidationError({"detail": "Contrato ja aceito para este pedido."})
+        if pedido.status not in (Pedido.Status.AGUARDANDO_ANALISE, Pedido.Status.RESERVADO):
+            raise serializers.ValidationError({"detail": "Pedido fora da etapa de aceite."})
+        contrato = Contrato.objects.select_for_update().filter(ativo=True).first()
+        if not contrato:
+            raise serializers.ValidationError({"detail": "Contrato vigente indisponivel."})
+        ContratoService.validar_dados_aceite(contrato, dados)
+        if dados["contrato_atualizado_em"] != contrato.atualizado_em:
+            raise serializers.ValidationError({"detail": "Contrato alterado. Confira o texto vigente."})
+        return ContratoService.registrar_aceite_do_pedido(
+            pedido, contrato, request, operador=request.user,
+        )
 
     @staticmethod
     @transaction.atomic
