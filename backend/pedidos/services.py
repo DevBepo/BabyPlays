@@ -1919,12 +1919,7 @@ class GestaoAdminPedidoService:
         pedido,
         status_unidade_em_locacao=UnidadeBrinquedo.Status.DISPONIVEL,
     ):
-        reservas = list(
-            ReservaUnidade.objects.select_for_update()
-            .filter(pedido=pedido, status=ReservaUnidade.Status.ATIVA)
-            .select_related("unidade_brinquedo")
-            .order_by("id")
-        )
+        reservas = OperacaoLocacaoService._reservas_ativas_travadas(pedido)
         unidades_por_id = OperacaoLocacaoService._unidades_travadas(reservas)
 
         for reserva in reservas:
@@ -2145,18 +2140,14 @@ class GestaoAdminPedidoService:
 
     @staticmethod
     def _reservas_para_alterar_periodo(pedido):
-        reservas = list(
-            ReservaUnidade.objects.select_for_update()
-            .filter(pedido=pedido, status=ReservaUnidade.Status.ATIVA)
-            .order_by("pk")
-        )
-        unidades = UnidadeBrinquedo.objects.select_for_update().filter(
-            pk__in=[reserva.unidade_brinquedo_id for reserva in reservas]
-        ).order_by("brinquedo_id", "pk")
+        reservas = OperacaoLocacaoService._reservas_ativas_travadas(pedido)
+        unidades = OperacaoLocacaoService._unidades_travadas(reservas)
+        if pedido.status != Pedido.Status.AGUARDANDO_ANALISE and pedido.itens.exists():
+            OperacaoLocacaoService._validar_reservas_compativeis(pedido, reservas)
         estados = {UnidadeBrinquedo.Status.DISPONIVEL}
         if pedido.status == Pedido.Status.EM_LOCACAO:
             estados.add(UnidadeBrinquedo.Status.EM_LOCACAO)
-        if any(unidade.status not in estados for unidade in unidades):
+        if any(unidade.status not in estados for unidade in unidades.values()):
             raise serializers.ValidationError({"disponibilidade": "Unidade indisponivel."})
         return reservas
 
@@ -2399,7 +2390,7 @@ class OperacaoLocacaoService:
     @staticmethod
     def _reservas_ativas_travadas(pedido):
         return list(
-            ReservaUnidade.objects.select_for_update()
+            ReservaUnidade.objects.select_for_update(of=("self",))
             .filter(
                 pedido=pedido,
                 status=ReservaUnidade.Status.ATIVA,
@@ -2414,7 +2405,7 @@ class OperacaoLocacaoService:
         unidades = list(
             UnidadeBrinquedo.objects.select_for_update()
             .filter(id__in=unidade_ids)
-            .order_by("id")
+            .order_by("brinquedo_id", "id")
         )
         unidades_por_id = {unidade.id: unidade for unidade in unidades}
         if len(unidades_por_id) != len(set(unidade_ids)):

@@ -3511,6 +3511,29 @@ class ReservaUnidadesPedidoAdminTests(APITestCase):
         self.pedido.save(update_fields=["status", "atualizado_em"])
         return item, unidade, reserva
 
+    def test_composicao_incompleta_impede_reagendamento_e_renovacao(self):
+        self.autenticar_admin()
+        self.pedido = self.criar_pedido(status_pedido=Pedido.Status.RESERVADO)
+        item = self.criar_item_brinquedo(quantidade=2)
+        reserva = self.criar_reserva(self.criar_unidade(), item=item)
+        url = f"/api/admin/pedidos/{self.pedido.pk}/"
+        fim = self.data_fim + timedelta(days=1)
+        for enviar, destino, dados in [
+            (self.client.patch, url, {
+                "data_inicio_locacao": self.data_inicio, "data_fim_locacao": fim,
+            }),
+            (self.client.post, url + "renovar/", {"nova_data_fim": fim}),
+        ]:
+            with self.subTest(destino=destino):
+                resposta = enviar(destino, dados, format="json")
+                self.assertEqual(resposta.status_code, 400)
+                self.assertIn("reservas", resposta.data)
+                self.pedido.refresh_from_db()
+                reserva.refresh_from_db()
+                self.assertEqual(self.pedido.data_fim_locacao, self.data_fim)
+                self.assertEqual(reserva.data_fim, self.data_fim)
+                self.assertFalse(self.pedido.historico.exists())
+
     def test_bloqueio_parcial_na_segunda_unidade_preserva_datas_de_todas(self):
         self.autenticar_admin()
         self.pedido = self.criar_pedido(status_pedido=Pedido.Status.RESERVADO)
@@ -3772,6 +3795,24 @@ class ReservaUnidadesPedidoAdminTests(APITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn("disponibilidade", response.data)
+
+    def test_conflito_no_ultimo_componente_desfaz_reservas_do_kit(self):
+        self.autenticar_admin()
+        self.pedido = self.criar_pedido()
+        self.criar_item_kit_personalizado()
+        self.criar_unidade()
+        self.criar_unidade()
+        ocupada = self.criar_unidade(brinquedo=self.outro_brinquedo)
+        anterior = self.criar_reserva(ocupada, pedido=self.criar_pedido())
+
+        resposta = self.client.post(self.url(), {}, format="json")
+
+        self.assertEqual(resposta.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("disponibilidade", resposta.data)
+        self.pedido.refresh_from_db()
+        self.assertEqual(self.pedido.status, Pedido.Status.AGUARDANDO_ANALISE)
+        self.assertFalse(self.pedido.historico.exists())
+        self.assertEqual(ReservaUnidade.objects.get(), anterior)
 
     def test_falta_de_estoque_gera_rollback_total_sem_reserva_parcial(self):
         self.autenticar_admin()

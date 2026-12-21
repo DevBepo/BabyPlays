@@ -17,6 +17,67 @@ from .services import GestaoAdminPedidoService, ReservaPedidoService
 
 @skipUnless(connection.vendor == "postgresql", "Requer bloqueio de linhas PostgreSQL")
 class ConcorrenciaReservaTests(TransactionTestCase):
+    def test_renovacao_disputa_segundo_componente_do_kit_sem_reserva_parcial(self):
+        admin = get_user_model().objects.create_user(username="operador", is_staff=True)
+        inicio = timezone.localdate() + timedelta(days=2)
+        meio = inicio + timedelta(days=2)
+        fim = meio + timedelta(days=2)
+        componentes = []
+        for nome in ("Piscina", "Gangorra"):
+            brinquedo = Brinquedo.objects.create(nome=nome, preco_aluguel="100.00")
+            UnidadeBrinquedo.objects.create(brinquedo=brinquedo, codigo=nome)
+            componentes.append({"brinquedo_id": brinquedo.pk, "quantidade": 1})
+
+        def criar_pedido(nome, de, ate):
+            return Pedido.objects.create(
+                nome_cliente_snapshot=nome, subtotal_itens_snapshot="100.00",
+                status=Pedido.Status.AGUARDANDO_ANALISE,
+                data_inicio_locacao=de, data_fim_locacao=ate,
+            )
+
+        atual = criar_pedido("Ana", inicio, meio)
+        novo = criar_pedido("Bia", meio, fim)
+        ItemPedido.objects.create(
+            pedido=atual, tipo_item=ItemCarrinho.TipoItem.BRINQUEDO,
+            brinquedo=brinquedo, quantidade=1, nome_snapshot="Gangorra",
+            preco_unitario_snapshot="100.00", subtotal_snapshot="100.00",
+        )
+        ItemPedido.objects.create(
+            pedido=novo, tipo_item=ItemCarrinho.TipoItem.KIT_PERSONALIZADO,
+            snapshot={"itens": componentes}, quantidade=1, nome_snapshot="Kit",
+            preco_unitario_snapshot="100.00", subtotal_snapshot="100.00",
+        )
+        ReservaPedidoService.reservar_unidades(atual)
+        barreira = Barrier(2)
+
+        def disputar(acao):
+            try:
+                connection.ensure_connection()
+                barreira.wait(timeout=10)
+                acao()
+                return True
+            except ValidationError as erro:
+                self.assertIn("disponibilidade", erro.detail)
+                return False
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            renovou, reservou = executor.map(disputar, [
+                lambda: GestaoAdminPedidoService.renovar(atual, admin, fim),
+                lambda: ReservaPedidoService.reservar_unidades(novo),
+            ])
+        self.assertNotEqual(renovou, reservou)
+        atual.refresh_from_db()
+        novo.refresh_from_db()
+        self.assertEqual(atual.data_fim_locacao, fim if renovou else meio)
+        self.assertEqual(atual.reservas_unidades.get().data_fim, atual.data_fim_locacao)
+        self.assertEqual(atual.historico.filter(acao=HistoricoPedido.Acao.RENOVADO).exists(), renovou)
+        self.assertEqual(novo.reservas_unidades.count(), 2 if reservou else 0)
+        self.assertEqual(
+            novo.status, Pedido.Status.RESERVADO if reservou else Pedido.Status.AGUARDANDO_ANALISE,
+        )
+
     def test_apenas_um_pedido_reserva_a_ultima_unidade(self):
         brinquedo = Brinquedo.objects.create(nome="Gangorra", preco_aluguel="100.00")
         UnidadeBrinquedo.objects.create(brinquedo=brinquedo, codigo="G-01")
