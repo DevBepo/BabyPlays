@@ -2403,6 +2403,10 @@ class PedidoAdminAPITests(APITestCase):
         self.assertEqual(pedido.status, Pedido.Status.CANCELADO)
         self.assertEqual(reserva.status, ReservaUnidade.Status.CANCELADA)
         self.assertEqual(unidade.status, UnidadeBrinquedo.Status.STANDBY)
+        self.client.delete(self.detalhe_url(pedido))
+        self.assertEqual(pedido.historico.get().dados["unidades"], [
+            {"id": unidade.pk, "status": "standby"}
+        ])
 
     def test_admin_exclui_pedido_retirado_sem_liberar_unidade(self):
         self.autenticar_admin()
@@ -2425,6 +2429,33 @@ class PedidoAdminAPITests(APITestCase):
         self.assertEqual(reserva.status, ReservaUnidade.Status.ENCERRADA)
         self.assertEqual(unidade.status, UnidadeBrinquedo.Status.HIGIENIZACAO)
 
+        self.assertEqual(pedido.historico.count(), 1)
+
+    def test_cancelar_reserva_futura_preserva_locacao_atual(self):
+        self.autenticar_admin()
+        atual = self.criar_pedido(status_pedido=Pedido.Status.EM_LOCACAO)
+        reserva = self.criar_reserva(atual, self.criar_item(atual))
+        unidade = reserva.unidade_brinquedo
+        unidade.status = UnidadeBrinquedo.Status.EM_LOCACAO
+        unidade.save()
+        futuro = self.criar_pedido(status_pedido=Pedido.Status.RESERVADO)
+        futuro.data_inicio_locacao = self.data_fim
+        futuro.data_fim_locacao = self.data_fim + timedelta(days=3)
+        futuro.save()
+        ReservaUnidade.objects.create(
+            pedido=futuro, item_pedido=self.criar_item(futuro), unidade_brinquedo=unidade,
+            data_inicio=futuro.data_inicio_locacao, data_fim=futuro.data_fim_locacao,
+            status=ReservaUnidade.Status.ATIVA,
+        )
+
+        response = self.client.delete(self.detalhe_url(futuro))
+
+        self.assertEqual(response.status_code, 204)
+        unidade.refresh_from_db()
+        reserva.refresh_from_db()
+        self.assertEqual(unidade.status, UnidadeBrinquedo.Status.EM_LOCACAO)
+        self.assertEqual(reserva.status, ReservaUnidade.Status.ATIVA)
+
     def test_admin_reverte_pedido_em_locacao_para_aguardando_analise(self):
         self.autenticar_admin()
         pedido = self.criar_pedido(status_pedido=Pedido.Status.EM_LOCACAO)
@@ -2434,9 +2465,27 @@ class PedidoAdminAPITests(APITestCase):
         unidade.status = UnidadeBrinquedo.Status.EM_LOCACAO
         unidade.save(update_fields=["status", "atualizado_em"])
 
+        for destino in (Pedido.Status.AGUARDANDO_ANALISE, Pedido.Status.RESERVADO, Pedido.Status.CONFIRMADO):
+            for dados in ({}, {"sem_saida_fisica": False}, {"sem_saida_fisica": "true"}):
+                response = self.client.post(
+                    f"/api/admin/pedidos/{pedido.id}/alterar-status/",
+                    {"status": destino, **dados}, format="json",
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("sem_saida_fisica", response.data)
         response = self.client.post(
             f"/api/admin/pedidos/{pedido.id}/alterar-status/",
-            {"status": Pedido.Status.AGUARDANDO_ANALISE},
+            {"status": Pedido.Status.CONFIRMADO, "sem_saida_fisica": True}, format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("contrato", response.data)
+        self.assertFalse(pedido.historico.exists())
+        reserva.refresh_from_db()
+        self.assertEqual(reserva.status, ReservaUnidade.Status.ATIVA)
+
+        response = self.client.post(
+            f"/api/admin/pedidos/{pedido.id}/alterar-status/",
+            {"status": Pedido.Status.AGUARDANDO_ANALISE, "sem_saida_fisica": True},
             format="json",
         )
 
@@ -2447,6 +2496,10 @@ class PedidoAdminAPITests(APITestCase):
         self.assertEqual(pedido.status, Pedido.Status.AGUARDANDO_ANALISE)
         self.assertEqual(reserva.status, ReservaUnidade.Status.CANCELADA)
         self.assertEqual(unidade.status, UnidadeBrinquedo.Status.DISPONIVEL)
+
+        dados = pedido.historico.get().dados
+        self.assertTrue(dados["sem_saida_fisica"])
+        self.assertEqual(dados["unidades"], [{"id": unidade.pk, "status": "disponivel"}])
 
     def test_endpoint_publico_continua_listando_apenas_pedidos_do_usuario(self):
         pedido_usuario = self.criar_pedido()
@@ -4298,6 +4351,39 @@ class ReservaUnidadesPedidoAdminTests(APITestCase):
             ).count(),
             1,
         )
+
+    def test_retirada_admin_registra_destino_e_operador(self):
+        _, unidade, _ = self.preparar_pedido_em_locacao()
+        model_admin = admin.site._registry[Pedido]
+        with patch.object(model_admin, "message_user"):
+            model_admin.registrar_retirada(
+                SimpleNamespace(user=self.admin), Pedido.objects.filter(pk=self.pedido.pk)
+            )
+        evento = self.pedido.historico.get()
+        self.assertEqual(evento.usuario_admin, self.admin)
+        self.assertEqual(evento.dados["unidades"], [{"id": unidade.pk, "status": "higienizacao"}])
+
+    def test_reversao_multiunidade_respeita_manutencao(self):
+        self.autenticar_admin()
+        self.pedido = self.criar_pedido(status_pedido=Pedido.Status.EM_LOCACAO)
+        item = self.criar_item_brinquedo(quantidade=2)
+        for codigo, estado in (("CAMA-001", "em_locacao"), ("CAMA-002", "manutencao")):
+            unidade = self.criar_unidade(codigo=codigo)
+            unidade.status = estado
+            unidade.save()
+            self.criar_reserva(unidade, item=item)
+
+        response = self.client.post(
+            f"/api/admin/pedidos/{self.pedido.pk}/alterar-status/",
+            {"status": "aguardando_analise", "sem_saida_fisica": True}, format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.pedido.refresh_from_db()
+        self.assertEqual(self.pedido.status, Pedido.Status.EM_LOCACAO)
+        self.assertFalse(self.pedido.historico.exists())
+        reservas = ReservaUnidade.objects.filter(pedido=self.pedido, status="ativa").order_by("id")
+        self.assertEqual(list(reservas.values_list("unidade_brinquedo__status", flat=True)),
+                         ["em_locacao", "manutencao"])
 
     def test_registrar_retirada_faz_rollback_se_unidade_estiver_inconsistente(self):
         self.autenticar_admin()
