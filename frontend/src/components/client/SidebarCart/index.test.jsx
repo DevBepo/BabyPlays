@@ -285,7 +285,7 @@ test("rejeição permite corrigir os dados e tentar novamente sem mostrar sucess
   expect(corposPost[1].numero).toBe("456");
 });
 
-test("resultado incerto orienta a conferir os pedidos e não repete automaticamente", async () => {
+test.each([408, 503])("resultado incerto %i orienta a conferir os pedidos e não repete automaticamente", async (status) => {
   let conversoes = 0;
 
   const { requisicoes } = instalarFetch(({ method, path }) => {
@@ -297,7 +297,7 @@ test("resultado incerto orienta a conferir os pedidos e não repete automaticame
     if (path === "/api/pedidos/converter-carrinho/" && method === "POST") {
       conversoes += 1;
       if (conversoes === 1) {
-        return jsonResponse(503, { detail: "Serviço indisponível" });
+        return jsonResponse(status, { detail: "Serviço indisponível" });
       }
       return jsonResponse(201, { id: 60, whatsapp_resumo: "Resumo conferido" });
     }

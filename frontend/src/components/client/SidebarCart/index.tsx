@@ -82,7 +82,7 @@ function getCheckoutApiError(error: unknown): CheckoutError {
   const message = typeof apiError.message === "string" ? apiError.message.trim() : "";
   const looksLikeHtml = /<\/?[a-z][\s\S]*>/i.test(message);
 
-  if (Number.isFinite(status) && status >= 400 && status < 500) {
+  if (Number.isFinite(status) && status >= 400 && status < 500 && status !== 408) {
     return {
       message: message && !looksLikeHtml ? message : CHECKOUT_REJECTED_FALLBACK_MESSAGE,
       canRetry: true,

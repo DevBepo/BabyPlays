@@ -929,7 +929,7 @@ class CarrinhoAPITests(APITestCase):
             "390.00",
         )
 
-    def test_checkout_rejeita_kit_festa_com_reserva_conflitante_no_periodo(self):
+    def _kit_no_carrinho_com_reserva_futura(self):
         self.adicionar_kit_festa()
         data_inicio = timezone.localdate() + timedelta(days=30)
         data_fim = data_inicio + timedelta(days=2)
@@ -954,6 +954,18 @@ class CarrinhoAPITests(APITestCase):
             status=ReservaUnidade.Status.ATIVA,
         )
 
+        return data_inicio, data_fim
+
+    def test_checkout_sem_datas_nao_reserva_kit_com_compromisso_futuro(self):
+        self._kit_no_carrinho_com_reserva_futura()
+        response = self.converter_carrinho_em_pedido(
+            data_inicio_locacao=None, data_fim_locacao=None, data_evento_pretendida=None,
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(ReservaUnidade.objects.count(), 1)
+
+    def test_checkout_rejeita_kit_festa_com_reserva_conflitante_no_periodo(self):
+        data_inicio, data_fim = self._kit_no_carrinho_com_reserva_futura()
         response = self.converter_carrinho_em_pedido(
             data_inicio_locacao=str(data_inicio),
             data_fim_locacao=str(data_fim),

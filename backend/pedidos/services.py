@@ -643,9 +643,13 @@ class PedidoService:
                 1
                 for dedicacao in item_kit.unidades_dedicadas.all()
                 if dedicacao.unidade.status == UnidadeBrinquedo.Status.DISPONIVEL
-                and not DisponibilidadeService.conflitos(data_inicio, data_fim).filter(
-                    unidade_brinquedo=dedicacao.unidade,
-                ).exists()
+                # Sem período, o checkout só cria uma solicitação, sem reservar.
+                and (
+                    not (data_inicio or data_fim)
+                    or not DisponibilidadeService.conflitos(data_inicio, data_fim).filter(
+                        unidade_brinquedo=dedicacao.unidade,
+                    ).exists()
+                )
             )
             quantidade_necessaria = item_kit.quantidade * quantidade
             if unidades_disponiveis < quantidade_necessaria:
@@ -2207,10 +2211,12 @@ class GestaoAdminPedidoService:
         unidades = OperacaoLocacaoService._unidades_travadas(reservas)
         if pedido.status != Pedido.Status.AGUARDANDO_ANALISE and pedido.itens.exists():
             OperacaoLocacaoService._validar_reservas_compativeis(pedido, reservas)
-        estados = {UnidadeBrinquedo.Status.DISPONIVEL}
-        if pedido.status == Pedido.Status.EM_LOCACAO:
-            estados.add(UnidadeBrinquedo.Status.EM_LOCACAO)
-        if any(unidade.status not in estados for unidade in unidades.values()):
+        esperado = (
+            UnidadeBrinquedo.Status.EM_LOCACAO
+            if pedido.status == Pedido.Status.EM_LOCACAO
+            else UnidadeBrinquedo.Status.DISPONIVEL
+        )
+        if any(unidade.status != esperado for unidade in unidades.values()):
             raise serializers.ValidationError({"disponibilidade": "Unidade indisponivel."})
         return reservas
 

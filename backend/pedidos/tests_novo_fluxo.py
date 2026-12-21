@@ -180,6 +180,18 @@ class RenovacaoPedidoTests(TestCase):
             ).exists()
         )
 
+    def test_renovacao_recusa_unidade_disponivel_em_locacao(self):
+        unidade = self.reserva.unidade_brinquedo
+        unidade.status = UnidadeBrinquedo.Status.DISPONIVEL
+        unidade.save(update_fields=["status"])
+        fim = self.pedido.data_fim_locacao
+        with self.assertRaises(ValidationError):
+            GestaoAdminPedidoService.renovar(self.pedido, self.admin, fim + timedelta(days=1))
+        self.pedido.refresh_from_db()
+        self.reserva.refresh_from_db()
+        self.assertEqual(self.pedido.data_fim_locacao, fim)
+        self.assertEqual(self.reserva.data_fim, fim)
+
     def test_renovacao_com_conflito_nao_altera_datas(self):
         outro_pedido = Pedido.objects.create(
             status=Pedido.Status.RESERVADO,
