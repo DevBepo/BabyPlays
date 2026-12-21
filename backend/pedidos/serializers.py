@@ -474,6 +474,8 @@ class AceiteContratoAdminSerializer(serializers.ModelSerializer):
     class Meta:
         model = AceiteContrato
         fields = (
+            "canal",
+            "operador",
             "id",
             "contrato",
             "versao_aceita",
@@ -567,6 +569,11 @@ class AdminDashboardResponseSerializer(serializers.Serializer):
 
 
 class PedidoAdminDetailSerializer(serializers.ModelSerializer):
+    periodo_locacao = serializers.SerializerMethodField()
+
+    def get_periodo_locacao(self, obj):
+        return PedidoService.periodo_registrado(obj.itens.all())
+
     cliente = ClientePedidoAdminResumoSerializer(read_only=True)
     usuario = UsuarioAdminResumoSerializer(read_only=True)
     confirmado_por = UsuarioAdminResumoSerializer(read_only=True)
@@ -590,6 +597,7 @@ class PedidoAdminDetailSerializer(serializers.ModelSerializer):
             "usuario",
             "cliente",
             "cliente_snapshot",
+            "periodo_locacao",
             "data_evento_pretendida",
             "data_inicio_locacao",
             "data_fim_locacao",
@@ -668,6 +676,7 @@ class RenovarPedidoAdminSerializer(serializers.Serializer):
 
 
 class AlterarStatusPedidoAdminSerializer(serializers.Serializer):
+    sem_saida_fisica = serializers.JSONField(required=False, default=False)
     status = serializers.ChoiceField(choices=Pedido.Status.choices)
 
 
@@ -702,6 +711,9 @@ class ItemPedidoManualAdminSerializer(serializers.Serializer):
 
 
 class PedidoManualAdminSerializer(serializers.Serializer):
+    confirmar_remocao_itens = serializers.BooleanField(required=False)
+    remover_inicio = serializers.BooleanField(required=False)
+    remover_periodo = serializers.BooleanField(required=False)
     nome = serializers.CharField(max_length=200, required=False, allow_blank=True)
     telefone = serializers.CharField(max_length=30, required=False, allow_blank=True)
     email = serializers.EmailField(max_length=254, required=False, allow_blank=True)
@@ -862,6 +874,9 @@ class AceitarContratoSerializer(serializers.Serializer):
     contrato_versao = serializers.CharField(max_length=50, trim_whitespace=True)
 
     campos_proibidos = {
+        "canal",
+        "operador",
+        "operador_id",
         "contrato_texto_snapshot",
         "contrato_versao_snapshot",
         "nome_cliente_snapshot",
@@ -893,6 +908,10 @@ class AceitarContratoSerializer(serializers.Serializer):
             )
 
         return attrs
+
+
+class AceiteWhatsAppSerializer(AceitarContratoSerializer):
+    contrato_atualizado_em = serializers.DateTimeField()
 
 
 class AceiteContratoSerializer(serializers.ModelSerializer):

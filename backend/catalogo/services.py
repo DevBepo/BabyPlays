@@ -666,6 +666,19 @@ class KitPersonalizavelService:
 
 class DisponibilidadeService:
     @staticmethod
+    def conflitos(data_inicio, data_fim):
+        reservas = ReservaUnidade.objects.filter(status=ReservaUnidade.Status.ATIVA)
+        if data_inicio and data_fim:
+            if data_fim <= data_inicio:
+                raise serializers.ValidationError({"data_fim": "Periodo invalido."})
+            reservas = reservas.filter(
+                Q(data_inicio__isnull=True)
+                | Q(data_fim__isnull=True)
+                | Q(data_inicio__lt=data_fim, data_fim__gt=data_inicio)
+            )
+        return reservas
+
+    @staticmethod
     def unidades_livres(brinquedo, data_inicio, data_fim):
         return (
             UnidadeBrinquedo.objects.filter(
@@ -673,12 +686,9 @@ class DisponibilidadeService:
                 status=UnidadeBrinquedo.Status.DISPONIVEL,
                 dedicacao_kit__isnull=True,
             )
-            .exclude(
-                reservas__status=ReservaUnidade.Status.ATIVA,
-                reservas__data_inicio__lt=data_fim,
-                reservas__data_fim__gt=data_inicio,
-            )
-            .distinct()
+            .exclude(pk__in=DisponibilidadeService.conflitos(
+                data_inicio, data_fim
+            ).values("unidade_brinquedo_id"))
         )
 
     @staticmethod
@@ -747,10 +757,8 @@ class DisponibilidadeService:
                 unidade
                 for unidade in unidades
                 if unidade.status == UnidadeBrinquedo.Status.DISPONIVEL
-                and not unidade.reservas.filter(
-                    status=ReservaUnidade.Status.ATIVA,
-                    data_inicio__lt=data_fim,
-                    data_fim__gt=data_inicio,
+                and not DisponibilidadeService.conflitos(data_inicio, data_fim).filter(
+                    unidade_brinquedo=unidade,
                 ).exists()
             ]
             item_disponivel = quantidade == 1 and len(livres) >= item.quantidade

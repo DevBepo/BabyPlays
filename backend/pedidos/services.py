@@ -18,7 +18,7 @@ from catalogo.models import (
     UnidadeBrinquedo,
 )
 from catalogo.serializers import ValidarSelecaoKitPersonalizavelSerializer
-from catalogo.services import BrinquedoService, KitPersonalizavelService
+from catalogo.services import BrinquedoService, DisponibilidadeService, KitPersonalizavelService
 from entregas.providers import (
     CepInvalidoError,
     CepNaoEncontradoError,
@@ -571,6 +571,21 @@ class PedidoService:
             }
 
     @staticmethod
+    def periodo_registrado(itens):
+        unico = None
+        for item in itens:
+            periodo = item.snapshot.get("periodo_locacao")
+            if not isinstance(periodo, dict):
+                return None
+            tipo = periodo.get("tipo")
+            if not isinstance(tipo, str) or tipo not in CarrinhoService.PERIODOS_LOCACAO:
+                return None
+            if unico and unico != tipo:
+                return None
+            unico = tipo
+        return unico
+
+    @staticmethod
     def _periodo_locacao_do_item(item):
         return item.snapshot.get("periodo_locacao", {}).get("tipo", "15_dias")
 
@@ -628,15 +643,9 @@ class PedidoService:
                 1
                 for dedicacao in item_kit.unidades_dedicadas.all()
                 if dedicacao.unidade.status == UnidadeBrinquedo.Status.DISPONIVEL
-                and (
-                    not data_inicio
-                    or not data_fim
-                    or not dedicacao.unidade.reservas.filter(
-                        status=ReservaUnidade.Status.ATIVA,
-                        data_inicio__lt=data_fim,
-                        data_fim__gt=data_inicio,
-                    ).exists()
-                )
+                and not DisponibilidadeService.conflitos(data_inicio, data_fim).filter(
+                    unidade_brinquedo=dedicacao.unidade,
+                ).exists()
             )
             quantidade_necessaria = item_kit.quantidade * quantidade
             if unidades_disponiveis < quantidade_necessaria:
@@ -960,7 +969,10 @@ class PedidoService:
                 ["", "Observacoes:", pedido.observacoes_cliente]
             )
         linhas.extend(["", f"Subtotal: R$ {pedido.subtotal_itens_snapshot:.2f}"])
-        if pedido.taxa_entrega_status_snapshot == Pedido.StatusTaxaEntrega.CALCULADA:
+        if (
+            pedido.taxa_entrega_status_snapshot == Pedido.StatusTaxaEntrega.CALCULADA
+            and pedido.taxa_entrega_retirada_snapshot is not None
+        ):
             taxa_formatada = f"{pedido.taxa_entrega_retirada_snapshot:.2f}".replace(
                 ".", ","
             )
@@ -1060,8 +1072,10 @@ class ContratoService:
         return request.META.get("HTTP_USER_AGENT", "")
 
     @staticmethod
-    def registrar_aceite_do_pedido(pedido, contrato, request=None):
+    def registrar_aceite_do_pedido(pedido, contrato, request=None, *, operador=None):
         aceite = AceiteContrato(
+            canal="whatsapp" if operador else "site",
+            operador=operador,
             pedido=pedido,
             contrato=contrato,
             contrato_versao_snapshot=contrato.versao,
@@ -1079,9 +1093,29 @@ class ContratoService:
 
     @staticmethod
     @transaction.atomic
+    def registrar_aceite_whatsapp(request, pedido_id, dados):
+        pedido = Pedido.objects.select_for_update().filter(pk=pedido_id).first()
+        if not pedido:
+            raise Http404("Pedido nao encontrado.")
+        if hasattr(pedido, "aceite_contrato"):
+            raise serializers.ValidationError({"detail": "Contrato ja aceito para este pedido."})
+        if pedido.status not in (Pedido.Status.AGUARDANDO_ANALISE, Pedido.Status.RESERVADO):
+            raise serializers.ValidationError({"detail": "Pedido fora da etapa de aceite."})
+        contrato = Contrato.objects.select_for_update().filter(ativo=True).first()
+        if not contrato:
+            raise serializers.ValidationError({"detail": "Contrato vigente indisponivel."})
+        ContratoService.validar_dados_aceite(contrato, dados)
+        if dados["contrato_atualizado_em"] != contrato.atualizado_em:
+            raise serializers.ValidationError({"detail": "Contrato alterado. Confira o texto vigente."})
+        return ContratoService.registrar_aceite_do_pedido(
+            pedido, contrato, request, operador=request.user,
+        )
+
+    @staticmethod
+    @transaction.atomic
     def registrar_aceite(request, pedido_id, dados):
         pedido = (
-            Pedido.objects.select_for_update()
+            Pedido.objects.select_for_update(of=("self",))
             .select_related("usuario", "cliente")
             .get(id=ContratoService.obter_pedido_do_request(request, pedido_id).id)
         )
@@ -1304,40 +1338,11 @@ class ReservaPedidoService:
             ).filter(
                 dedicada_ao_kit=True,
             )
-        if data_inicio and data_fim:
-            queryset = queryset.exclude(
-                Q(
-                    reservas__status=ReservaUnidade.Status.ATIVA,
-                    reservas__data_inicio__isnull=True,
-                )
-                | Q(
-                    reservas__status=ReservaUnidade.Status.ATIVA,
-                    reservas__data_fim__isnull=True,
-                )
-                | Q(
-                    reservas__status=ReservaUnidade.Status.ATIVA,
-                    reservas__data_inicio__lt=data_fim,
-                    reservas__data_fim__gt=data_inicio,
-                )
-            )
-        else:
-            queryset = queryset.exclude(
-                reservas__status=ReservaUnidade.Status.ATIVA
-            )
+        # Reconsultar reservas depois de obter os bloqueios, em um novo snapshot.
         unidades = list(queryset.order_by("id"))
-        if not unidades:
-            return []
-
-        bloqueios = ReservaUnidade.objects.filter(
+        bloqueios = DisponibilidadeService.conflitos(data_inicio, data_fim).filter(
             unidade_brinquedo_id__in=[unidade.id for unidade in unidades],
-            status=ReservaUnidade.Status.ATIVA,
         )
-        if data_inicio and data_fim:
-            bloqueios = bloqueios.filter(
-                Q(data_inicio__isnull=True)
-                | Q(data_fim__isnull=True)
-                | Q(data_inicio__lt=data_fim, data_fim__gt=data_inicio)
-            )
         unidade_ids_bloqueadas = set(
             bloqueios.values_list("unidade_brinquedo_id", flat=True)
         )
@@ -1939,17 +1944,20 @@ class GestaoAdminPedidoService:
         pedido,
         status_unidade_em_locacao=UnidadeBrinquedo.Status.DISPONIVEL,
     ):
-        reservas = list(
-            ReservaUnidade.objects.select_for_update()
-            .filter(pedido=pedido, status=ReservaUnidade.Status.ATIVA)
-            .select_related("unidade_brinquedo")
-            .order_by("id")
-        )
+        reservas = OperacaoLocacaoService._reservas_ativas_travadas(pedido)
         unidades_por_id = OperacaoLocacaoService._unidades_travadas(reservas)
+
+        em_locacao = pedido.status == Pedido.Status.EM_LOCACAO
+        if em_locacao:
+            OperacaoLocacaoService._validar_reservas_compativeis(pedido, reservas)
 
         for reserva in reservas:
             unidade = unidades_por_id[reserva.unidade_brinquedo_id]
-            if unidade.status == UnidadeBrinquedo.Status.EM_LOCACAO:
+            if em_locacao:
+                if unidade.status != UnidadeBrinquedo.Status.EM_LOCACAO:
+                    raise serializers.ValidationError(
+                        {"unidades": "Unidade reservada nao esta em locacao."}
+                    )
                 unidade.status = status_unidade_em_locacao
                 unidade.save(update_fields=["status", "atualizado_em"])
             reserva.status = ReservaUnidade.Status.CANCELADA
@@ -1957,30 +1965,7 @@ class GestaoAdminPedidoService:
 
         pedido.status = Pedido.Status.AGUARDANDO_ANALISE
         pedido.save(update_fields=["status", "atualizado_em"])
-        return pedido
-
-    @staticmethod
-    def _garantir_aceite_whatsapp_para_pedido_manual(pedido):
-        if hasattr(pedido, "aceite_contrato"):
-            return
-        manual = pedido.historico.filter(
-            dados__origem="pedido_manual"
-        ).exists()
-        if not manual:
-            return
-        contrato = ContratoService.obter_contrato_vigente()
-        AceiteContrato.objects.create(
-            pedido=pedido,
-            contrato=contrato,
-            contrato_versao_snapshot=contrato.versao,
-            contrato_titulo_snapshot=contrato.titulo,
-            contrato_texto_snapshot=contrato.texto,
-            nome_cliente_snapshot=pedido.nome_cliente_snapshot,
-            email_cliente_snapshot=pedido.email_cliente_snapshot,
-            aceito_em=timezone.now(),
-            ip=None,
-            user_agent="Aceite informado ao confirmar pedido manual recebido via WhatsApp.",
-        )
+        return [{"id": u.pk, "status": u.status} for u in unidades_por_id.values()]
 
     @staticmethod
     def _snapshot_item_manual(dados):
@@ -2017,18 +2002,9 @@ class GestaoAdminPedidoService:
                             )
                         }
                     )
-                bloqueios = ReservaUnidade.objects.filter(
-                    unidade_brinquedo_id__in=unidade_ids,
-                    status=ReservaUnidade.Status.ATIVA,
-                )
-                inicio = dados.get("data_inicio")
-                fim = dados.get("data_fim")
-                if inicio and fim:
-                    bloqueios = bloqueios.filter(
-                        Q(data_inicio__isnull=True)
-                        | Q(data_fim__isnull=True)
-                        | Q(data_inicio__lt=fim, data_fim__gt=inicio)
-                    )
+                bloqueios = DisponibilidadeService.conflitos(
+                    dados.get("data_inicio"), dados.get("data_fim")
+                ).filter(unidade_brinquedo_id__in=unidade_ids)
                 if bloqueios.exists():
                     raise serializers.ValidationError(
                         {"itens": "Uma ou mais unidades selecionadas ja estao reservadas."}
@@ -2054,55 +2030,145 @@ class GestaoAdminPedidoService:
         return None, objeto, snapshot
 
     @staticmethod
-    @transaction.atomic
-    def salvar_pedido_manual(pedido, dados, usuario_admin):
-        criando = pedido is None
-        if criando:
-            pedido = Pedido(status=Pedido.Status.AGUARDANDO_ANALISE)
-        elif pedido.status != Pedido.Status.AGUARDANDO_ANALISE:
-            raise serializers.ValidationError(
-                {"status": "Somente pedidos em analise podem ter seus itens editados."}
-            )
-
-        periodo = dados.get("periodo_locacao")
-        inicio = dados.get("data_inicio")
-        fim = None
-        if inicio and periodo:
-            fim = inicio + timedelta(days=CarrinhoService.PERIODOS_LOCACAO[periodo]["dias"])
-
-        pedido.nome_cliente_snapshot = dados.get("nome", "")
-        pedido.telefone_cliente_snapshot = dados.get("telefone", "")
-        pedido.email_cliente_snapshot = dados.get("email", "")
-        pedido.observacoes_cliente = dados.get("observacoes", "")
-        pedido.data_evento_pretendida = inicio
-        pedido.data_inicio_locacao = inicio
-        pedido.data_fim_locacao = fim
-        pedido.endereco_entrega_snapshot = {
-            chave: valor
-            for chave, valor in {
-                "cep": dados.get("cep", ""),
-                "numero": dados.get("numero", ""),
-                "complemento": dados.get("complemento", ""),
-            }.items()
-            if valor
-        }
+    def _atualizar_frete_manual(pedido, dados):
+        endereco = pedido.endereco_entrega_snapshot or {}
+        anterior = {k: endereco.get(k) or "" for k in ("cep", "numero", "complemento")}
+        anterior["cep"] = "".join(c for c in anterior["cep"] if c.isdigit())
+        dados = {k: dados.get(k, valor) for k, valor in anterior.items()}
+        if dados == anterior:
+            return False
+        pedido.endereco_entrega_snapshot = {k: v for k, v in dados.items() if v}
         pedido.taxa_entrega_status_snapshot = Pedido.StatusTaxaEntrega.A_CONFIRMAR
         pedido.distancia_ida_km_snapshot = None
         pedido.distancia_total_km_snapshot = None
         pedido.valor_por_km_snapshot = None
         pedido.taxa_entrega_retirada_snapshot = None
-        pedido.subtotal_itens_snapshot = Decimal("0.00")
-        pedido.total_estimado_snapshot = Decimal("0.00")
-        pedido.save()
+        if dados["cep"] and dados["numero"]:
+            calculo = PedidoService._calcular_taxa_entrega(dados)
+            pedido.endereco_entrega_snapshot = calculo["endereco_interpretado"]
+            pedido.distancia_ida_km_snapshot = calculo["distancia_ida_km"]
+            pedido.distancia_total_km_snapshot = calculo["distancia_total_km"]
+            pedido.valor_por_km_snapshot = calculo["valor_por_km"]
+            pedido.taxa_entrega_retirada_snapshot = calculo.get("taxa")
+            pedido.taxa_entrega_status_snapshot = calculo["status"]
+        return True
 
-        pedido.itens.all().delete()
-        subtotal = Decimal("0.00")
-        for item_dados in dados.get("itens", []):
+    @staticmethod
+    def _validar_disponibilidade_manual(pedido):
+        demandas = ReservaPedidoService._montar_demandas(pedido)
+        for brinquedo_id in sorted(demandas):
+            grupos = {}
+            for origem in demandas[brinquedo_id]["origens"]:
+                kit_id = origem["item_pedido"].kit_festa_id
+                grupos.setdefault(kit_id, []).append(origem)
+            for kit_id, origens in grupos.items():
+                livres = ReservaPedidoService._unidades_candidatas_livres(
+                    brinquedo_id, pedido.data_inicio_locacao, pedido.data_fim_locacao, kit_id
+                )
+                selecionadas = [uid for origem in origens for uid in origem["unidade_ids"]]
+                if (
+                    len(livres) < sum(origem["quantidade"] for origem in origens)
+                    or len(set(selecionadas)) != len(selecionadas)
+                    or not set(selecionadas).issubset({unidade.id for unidade in livres})
+                ):
+                    raise serializers.ValidationError(
+                        {"itens": "Unidades indisponiveis para o periodo selecionado."}
+                    )
+
+    @staticmethod
+    def _linha_manual(item):
+        return {
+            "tipo_item": item.tipo_item,
+            "item_id": item.brinquedo_id or item.kit_festa_id
+            or item.snapshot.get(item.tipo_item, {}).get("id"),
+            "quantidade": item.quantidade,
+            "unidade_ids": sorted(item.snapshot.get("unidade_ids_selecionadas", [])),
+        }
+
+    @staticmethod
+    @transaction.atomic
+    def salvar_pedido_manual(pedido, dados, usuario_admin):
+        criando = pedido is None
+        if criando:
+            pedido = Pedido(
+                status=Pedido.Status.AGUARDANDO_ANALISE,
+                taxa_entrega_status_snapshot=Pedido.StatusTaxaEntrega.A_CONFIRMAR,
+            )
+        else:
+            pedido = Pedido.objects.select_for_update().get(pk=pedido.pk)
+        if pedido.status != Pedido.Status.AGUARDANDO_ANALISE:
+            raise serializers.ValidationError(
+                {"status": "Somente pedidos em analise podem ter seus itens editados."}
+            )
+
+        pedido.nome_cliente_snapshot = dados.get("nome", pedido.nome_cliente_snapshot)
+        pedido.telefone_cliente_snapshot = dados.get("telefone", pedido.telefone_cliente_snapshot)
+        pedido.email_cliente_snapshot = dados.get("email", pedido.email_cliente_snapshot)
+        pedido.observacoes_cliente = dados.get("observacoes", pedido.observacoes_cliente)
+        mudou_frete = GestaoAdminPedidoService._atualizar_frete_manual(pedido, dados)
+        anteriores = [] if criando else list(pedido.itens.all())
+        registrado = PedidoService.periodo_registrado(anteriores)
+        periodo = dados.get("periodo_locacao") or registrado
+        inicio = dados.get("data_inicio", pedido.data_inicio_locacao)
+        fim_anterior = pedido.data_fim_locacao
+        mudou_inicio = inicio != pedido.data_inicio_locacao
+        if mudou_inicio and not inicio and not dados.get("remover_inicio"):
+            raise serializers.ValidationError({"data_inicio": "Confirme a retirada do inicio."})
+        if dados.get("remover_inicio") and ("data_inicio" not in dados or inicio):
+            raise serializers.ValidationError({"data_inicio": "Remocao de inicio ambigua."})
+        mudou_prazo = periodo != registrado
+        if mudou_inicio:
+            pedido.data_evento_pretendida = pedido.data_inicio_locacao = inicio
+        remover_periodo = dados.get("remover_periodo")
+        if remover_periodo and (
+            not registrado or "periodo_locacao" not in dados or dados["periodo_locacao"] is not None
+        ):
+            raise serializers.ValidationError({"periodo_locacao": "Remocao de prazo ambigua."})
+        if mudou_inicio or mudou_prazo or remover_periodo:
+            pedido.data_fim_locacao = None
+            if inicio and periodo and not remover_periodo:
+                pedido.data_fim_locacao = inicio + timedelta(
+                    days=CarrinhoService.PERIODOS_LOCACAO[periodo]["dias"]
+                )
+
+        linhas = [GestaoAdminPedidoService._linha_manual(item) for item in anteriores]
+        enviados = dados.get("itens", linhas.copy())
+        if len(enviados) < len(anteriores) and not dados.get("confirmar_remocao_itens"):
+            raise serializers.ValidationError({"itens": "Confirme a remocao dos itens."})
+        pendentes = []
+        remover = list(anteriores)
+        for linha in enviados:
+            normalizada = {**linha, "unidade_ids": sorted(linha["unidade_ids"])}
+            if not mudou_prazo and normalizada in linhas:
+                indice = linhas.index(normalizada)
+                linhas.pop(indice)
+                remover.pop(indice)
+            else:
+                pendentes.append(linha)
+
+        if remover_periodo:
+            if pendentes:
+                raise serializers.ValidationError({"itens": "Informe o prazo dos novos itens."})
+            for item in anteriores:
+                item.snapshot.pop("periodo_locacao", None)
+                item.save(update_fields=["snapshot"])
+        if not criando and not periodo and (
+            pendentes or (mudou_inicio and inicio and (anteriores or fim_anterior))
+        ):
+            raise serializers.ValidationError({"periodo_locacao": "Informe um prazo unico."})
+
+        if criando:
+            pedido.subtotal_itens_snapshot = pedido.total_estimado_snapshot = Decimal("0.00")
+            pedido.save()
+        if remover:
+            pedido.itens.filter(pk__in=[item.pk for item in remover]).delete()
+        subtotal = pedido.subtotal_itens_snapshot - sum(item.subtotal_snapshot for item in remover)
+        for item_dados in pendentes:
             item_com_periodo = {
                 **item_dados,
                 "periodo_locacao": periodo,
                 "data_inicio": inicio,
-                "data_fim": fim,
+                "data_fim": pedido.data_fim_locacao,
             }
             brinquedo, kit, snapshot = GestaoAdminPedidoService._snapshot_item_manual(
                 item_com_periodo
@@ -2119,26 +2185,13 @@ class GestaoAdminPedidoService:
                 snapshot=snapshot["snapshot"],
             )
             subtotal += snapshot["subtotal"]
-        taxa = None
-        if dados.get("cep") and dados.get("numero"):
-            calculo = PedidoService._calcular_taxa_entrega(
-                {
-                    "cep": dados["cep"],
-                    "numero": dados["numero"],
-                    "complemento": dados.get("complemento", ""),
-                }
+        if not criando and enviados and (mudou_inicio or mudou_prazo or remover or pendentes):
+            GestaoAdminPedidoService._validar_disponibilidade_manual(pedido)
+        if mudou_frete or remover or pendentes:
+            pedido.subtotal_itens_snapshot = subtotal
+            pedido.total_estimado_snapshot = quantizar_decimal(
+                subtotal + (pedido.taxa_entrega_retirada_snapshot or 0)
             )
-            taxa = calculo.get("taxa")
-            pedido.endereco_entrega_snapshot = calculo["endereco_interpretado"]
-            pedido.distancia_ida_km_snapshot = calculo["distancia_ida_km"]
-            pedido.distancia_total_km_snapshot = calculo["distancia_total_km"]
-            pedido.valor_por_km_snapshot = calculo["valor_por_km"]
-            pedido.taxa_entrega_retirada_snapshot = taxa
-            pedido.taxa_entrega_status_snapshot = calculo["status"]
-        pedido.subtotal_itens_snapshot = subtotal
-        pedido.total_estimado_snapshot = quantizar_decimal(
-            subtotal + (taxa or Decimal("0.00"))
-        )
         pedido.save()
         GestaoAdminPedidoService._registrar(
             pedido,
@@ -2147,6 +2200,19 @@ class GestaoAdminPedidoService:
             {"origem": "pedido_manual", "operacao": "criado" if criando else "editado"},
         )
         return pedido
+
+    @staticmethod
+    def _reservas_para_alterar_periodo(pedido):
+        reservas = OperacaoLocacaoService._reservas_ativas_travadas(pedido)
+        unidades = OperacaoLocacaoService._unidades_travadas(reservas)
+        if pedido.status != Pedido.Status.AGUARDANDO_ANALISE and pedido.itens.exists():
+            OperacaoLocacaoService._validar_reservas_compativeis(pedido, reservas)
+        estados = {UnidadeBrinquedo.Status.DISPONIVEL}
+        if pedido.status == Pedido.Status.EM_LOCACAO:
+            estados.add(UnidadeBrinquedo.Status.EM_LOCACAO)
+        if any(unidade.status not in estados for unidade in unidades.values()):
+            raise serializers.ValidationError({"disponibilidade": "Unidade indisponivel."})
+        return reservas
 
     @staticmethod
     @transaction.atomic
@@ -2169,18 +2235,11 @@ class GestaoAdminPedidoService:
                 {"data_evento_pretendida": "A data do evento nao pode estar no passado."}
             )
 
-        reservas = list(
-            ReservaUnidade.objects.select_for_update().filter(
-                pedido=pedido, status=ReservaUnidade.Status.ATIVA
-            )
-        )
+        reservas = GestaoAdminPedidoService._reservas_para_alterar_periodo(pedido)
         for reserva in reservas:
-            conflito = ReservaUnidade.objects.filter(
+            conflito = DisponibilidadeService.conflitos(data_inicio, data_fim).filter(
                 unidade_brinquedo_id=reserva.unidade_brinquedo_id,
-                status=ReservaUnidade.Status.ATIVA,
-                data_inicio__lt=data_fim,
-                data_fim__gt=data_inicio,
-            ).exclude(pedido=pedido).exists()
+            ).exclude(pk=reserva.pk).exists()
             if conflito:
                 raise serializers.ValidationError(
                     {"disponibilidade": "Uma unidade reservada possui conflito nas novas datas."}
@@ -2233,20 +2292,13 @@ class GestaoAdminPedidoService:
             raise serializers.ValidationError(
                 {"nova_data_fim": "A nova data final deve ampliar o periodo atual."}
             )
-        reservas = list(
-            ReservaUnidade.objects.select_for_update().filter(
-                pedido=pedido, status=ReservaUnidade.Status.ATIVA
-            )
-        )
+        reservas = GestaoAdminPedidoService._reservas_para_alterar_periodo(pedido)
         if not reservas:
             raise serializers.ValidationError({"reservas": "Pedido sem reservas ativas."})
         for reserva in reservas:
-            if ReservaUnidade.objects.filter(
+            if DisponibilidadeService.conflitos(reserva.data_inicio, nova_data_fim).filter(
                 unidade_brinquedo_id=reserva.unidade_brinquedo_id,
-                status=ReservaUnidade.Status.ATIVA,
-                data_inicio__lt=nova_data_fim,
-                data_fim__gt=pedido.data_fim_locacao,
-            ).exclude(pedido=pedido).exists():
+            ).exclude(pk=reserva.pk).exists():
                 raise serializers.ValidationError(
                     {"disponibilidade": "A renovacao conflita com outra reserva."}
                 )
@@ -2269,7 +2321,7 @@ class GestaoAdminPedidoService:
     def cancelar(pedido, usuario_admin):
         pedido = Pedido.objects.select_for_update().get(pk=pedido.pk)
         anterior = pedido.status
-        GestaoAdminPedidoService._reverter_para_analise(
+        unidades = GestaoAdminPedidoService._reverter_para_analise(
             pedido,
             status_unidade_em_locacao=UnidadeBrinquedo.Status.STANDBY,
         )
@@ -2277,13 +2329,13 @@ class GestaoAdminPedidoService:
         pedido.save(update_fields=["status", "atualizado_em"])
         GestaoAdminPedidoService._registrar(
             pedido, usuario_admin, HistoricoPedido.Acao.STATUS_ALTERADO,
-            {"anterior": anterior, "novo": pedido.status},
+            {"anterior": anterior, "novo": pedido.status, "unidades": unidades},
         )
         return pedido
 
     @staticmethod
     @transaction.atomic
-    def alterar_status(pedido, usuario_admin, novo_status):
+    def alterar_status(pedido, usuario_admin, novo_status, *, sem_saida_fisica=False):
         pedido = Pedido.objects.select_for_update().get(pk=pedido.pk)
         if pedido.status == novo_status:
             return pedido
@@ -2291,8 +2343,19 @@ class GestaoAdminPedidoService:
         if novo_status == Pedido.Status.CANCELADO:
             return GestaoAdminPedidoService.cancelar(pedido, usuario_admin)
 
+        dados = {"anterior": anterior, "novo": novo_status}
+        if anterior == Pedido.Status.EM_LOCACAO and novo_status != Pedido.Status.RETIRADO:
+            dados["sem_saida_fisica"] = True
+            if sem_saida_fisica is not True:
+                raise serializers.ValidationError({
+                    "sem_saida_fisica": (
+                        "Confirme que nenhuma unidade saiu fisicamente. Se voltou, registre "
+                        "a retirada. Se ainda esta com o cliente ou ha duvida, mantenha a locacao."
+                    )
+                })
+
         if novo_status == Pedido.Status.AGUARDANDO_ANALISE:
-            GestaoAdminPedidoService._reverter_para_analise(pedido)
+            dados["unidades"] = GestaoAdminPedidoService._reverter_para_analise(pedido)
         else:
             ordem = {
                 Pedido.Status.AGUARDANDO_ANALISE: 0,
@@ -2302,15 +2365,12 @@ class GestaoAdminPedidoService:
                 Pedido.Status.RETIRADO: 4,
             }
             if pedido.status not in ordem or ordem[pedido.status] > ordem[novo_status]:
-                pedido = GestaoAdminPedidoService._reverter_para_analise(pedido)
+                dados["unidades"] = GestaoAdminPedidoService._reverter_para_analise(pedido)
 
             if ordem[pedido.status] < ordem[Pedido.Status.RESERVADO] <= ordem[novo_status]:
                 ReservaPedidoService.reservar_unidades(pedido)
             pedido = Pedido.objects.get(pk=pedido.pk)
             if ordem[pedido.status] < ordem[Pedido.Status.CONFIRMADO] <= ordem[novo_status]:
-                GestaoAdminPedidoService._garantir_aceite_whatsapp_para_pedido_manual(
-                    pedido
-                )
                 ConfirmacaoPedidoService.confirmar(pedido, usuario_admin)
             pedido = Pedido.objects.get(pk=pedido.pk)
             if ordem[pedido.status] < ordem[Pedido.Status.EM_LOCACAO] <= ordem[novo_status]:
@@ -2318,11 +2378,12 @@ class GestaoAdminPedidoService:
             pedido = Pedido.objects.get(pk=pedido.pk)
             if ordem[pedido.status] < ordem[Pedido.Status.RETIRADO] <= ordem[novo_status]:
                 OperacaoLocacaoService.registrar_retirada(pedido, usuario_admin)
+                return Pedido.objects.get(pk=pedido.pk)
 
         pedido = Pedido.objects.get(pk=pedido.pk)
         GestaoAdminPedidoService._registrar(
             pedido, usuario_admin, HistoricoPedido.Acao.STATUS_ALTERADO,
-            {"anterior": anterior, "novo": pedido.status},
+            dados,
         )
         return pedido
 
@@ -2346,7 +2407,7 @@ class ConfirmacaoPedidoService:
             )
         if not hasattr(pedido, "aceite_contrato"):
             raise serializers.ValidationError(
-                {"contrato": "Pedido sem contrato aceito."}
+                {"contrato": "Registre o aceite do contrato pelo cliente antes de confirmar o pedido."}
             )
         if not pedido.data_inicio_locacao or not pedido.data_fim_locacao:
             raise serializers.ValidationError(
@@ -2404,7 +2465,7 @@ class OperacaoLocacaoService:
     @staticmethod
     def _reservas_ativas_travadas(pedido):
         return list(
-            ReservaUnidade.objects.select_for_update()
+            ReservaUnidade.objects.select_for_update(of=("self",))
             .filter(
                 pedido=pedido,
                 status=ReservaUnidade.Status.ATIVA,
@@ -2419,7 +2480,7 @@ class OperacaoLocacaoService:
         unidades = list(
             UnidadeBrinquedo.objects.select_for_update()
             .filter(id__in=unidade_ids)
-            .order_by("id")
+            .order_by("brinquedo_id", "id")
         )
         unidades_por_id = {unidade.id: unidade for unidade in unidades}
         if len(unidades_por_id) != len(set(unidade_ids)):
@@ -2529,6 +2590,14 @@ class OperacaoLocacaoService:
 
         pedido.status = Pedido.Status.RETIRADO
         pedido.save(update_fields=["status", "atualizado_em"])
+        GestaoAdminPedidoService._registrar(
+            pedido, usuario_admin, HistoricoPedido.Acao.STATUS_ALTERADO,
+            {
+                "anterior": Pedido.Status.EM_LOCACAO,
+                "novo": pedido.status,
+                "unidades": [{"id": u.pk, "status": u.status} for u in unidades_atualizadas],
+            },
+        )
 
         return OperacaoLocacaoService._resposta(
             pedido,
