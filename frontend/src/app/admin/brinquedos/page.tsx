@@ -501,7 +501,7 @@ export default function ListaBrinquedosAdmin() {
 
   async function reenviarFotos() {
     const brinquedoId = brinquedoEmEdicao ?? brinquedoCriadoId;
-    if (brinquedoId === null || envioFotos.enviandoFotos) {
+    if (brinquedoId === null || salvandoRef.current || envioFotos.enviandoFotos) {
       return;
     }
 
@@ -536,7 +536,6 @@ export default function ListaBrinquedosAdmin() {
     if (
       salvandoRef.current ||
       salvando ||
-      brinquedoCriadoId !== null ||
       envioFotos.enviandoFotos ||
       aguardandoListagem
     ) {
@@ -575,6 +574,10 @@ export default function ListaBrinquedosAdmin() {
       if (brinquedoId !== null) {
         await atualizarBrinquedo(brinquedoId, payload);
         mensagem = "Brinquedo atualizado com sucesso.";
+        if (envioFotos.pendenciaFotos) {
+          setSucesso(mensagem);
+          return;
+        }
       } else {
         try {
           const criado = await criarBrinquedo(payload);
@@ -824,7 +827,7 @@ export default function ListaBrinquedosAdmin() {
                 galeriaImagens={envioFotos.galeriaImagens}
                 galeriaCarregando={envioFotos.galeriaCarregando}
                 galeriaErro={envioFotos.galeriaErro}
-                enviandoFotos={envioFotos.enviandoFotos}
+                enviandoFotos={envioFotos.enviandoFotos || salvando}
                 podeReenviar={selecaoFotos.fotos.length > 0}
                 onReenviar={() => void reenviarFotos()}
                 onRecarregarGaleria={() => {
@@ -1153,7 +1156,7 @@ export default function ListaBrinquedosAdmin() {
                     onAdicionar={selecaoFotos.adicionarArquivos}
                     onRemover={selecaoFotos.removerFoto}
                     onDefinirPrincipal={selecaoFotos.definirPrincipal}
-                    disabled={salvando || envioFotos.enviandoFotos}
+                    disabled={salvando || envioFotos.enviandoFotos || envioFotos.principalPendente}
                     vazioTexto={
                       brinquedoAtual
                         ? "Nenhuma foto nova selecionada."
@@ -1292,12 +1295,11 @@ export default function ListaBrinquedosAdmin() {
                 loading={salvando}
                 disabled={
                   salvando ||
-                  brinquedoCriadoId !== null ||
                   aguardandoListagem ||
                   envioFotos.enviandoFotos
                 }
               >
-                {brinquedoEmEdicao ? "Salvar alteracoes" : "Criar brinquedo"}
+                {brinquedoVinculadoId !== null ? "Salvar alteracoes" : "Criar brinquedo"}
               </Button>
             </div>
           </form>

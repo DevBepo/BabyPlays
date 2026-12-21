@@ -13,6 +13,7 @@ export type ResultadoEnvioFotos =
   | "sucesso"
   | "rejeitado"
   | "incerto"
+  | "principal-pendente"
   | "ignorado";
 
 type OpcoesEnvioFotos = {
@@ -70,13 +71,35 @@ export function useEnvioFotosBrinquedo({
     }
   }, []);
 
+  const [principalPendenteId, setPrincipalPendenteId] = useState<number | null>(null);
+
+  const definirPrincipal = useCallback(
+    async (brinquedoId: number, imagemId: number): Promise<ResultadoEnvioFotos> => {
+      try {
+        await definirImagemPrincipalBrinquedo(brinquedoId, imagemId);
+        setPrincipalPendenteId(null);
+        setAvisoFotos(null);
+        return "sucesso";
+      } catch (error) {
+        setPrincipalPendenteId(imagemId);
+        setAvisoFotos(
+          isApiError(error)
+            ? `As fotos foram salvas, mas nao foi possivel definir a principal: ${error.message}`
+            : "As fotos foram salvas, mas nao foi possivel definir a foto principal.",
+        );
+        return "principal-pendente";
+      }
+    },
+    [],
+  );
+
   const enviarFotos = useCallback(
     async (brinquedoId: number): Promise<ResultadoEnvioFotos> => {
       if (enviandoRef.current) {
         return "ignorado";
       }
 
-      if (fotos.length === 0) {
+      if (principalPendenteId === null && fotos.length === 0) {
         setErroFotos(null);
         return "sucesso";
       }
@@ -84,7 +107,6 @@ export function useEnvioFotosBrinquedo({
       enviandoRef.current = true;
       setEnviandoFotos(true);
       setErroFotos(null);
-      setAvisoFotos(null);
 
       const indicePrincipal = principalChave
         ? fotos.findIndex((foto) => foto.chave === principalChave)
@@ -92,6 +114,10 @@ export function useEnvioFotosBrinquedo({
       const arquivos = fotos.map((foto) => foto.arquivo);
 
       try {
+        if (principalPendenteId !== null) {
+          return await definirPrincipal(brinquedoId, principalPendenteId);
+        }
+
         const resposta = await uploadImagensBrinquedo(
           brinquedoId,
           arquivos,
@@ -100,27 +126,14 @@ export function useEnvioFotosBrinquedo({
 
         setResultadoIncerto(false);
 
-        if (indicePrincipal >= 0) {
-          const imagemPrincipal = resposta.imagens?.[indicePrincipal];
-          if (imagemPrincipal && !imagemPrincipal.principal) {
-            try {
-              await definirImagemPrincipalBrinquedo(
-                brinquedoId,
-                imagemPrincipal.id,
-              );
-            } catch (error) {
-              setAvisoFotos(
-                isApiError(error)
-                  ? `As fotos foram salvas, mas nao foi possivel definir a principal: ${error.message}`
-                  : "As fotos foram salvas, mas nao foi possivel definir a foto principal.",
-              );
-            }
-          }
-        }
-
         limparSelecao();
         setGaleriaImagens(null);
         setGaleriaErro(null);
+
+        const principal = resposta.imagens?.[indicePrincipal];
+        if (principal && !principal.principal) {
+          return await definirPrincipal(brinquedoId, principal.id);
+        }
         return "sucesso";
       } catch (error) {
         if (ehRejeicaoValidada(error)) {
@@ -143,12 +156,13 @@ export function useEnvioFotosBrinquedo({
         setEnviandoFotos(false);
       }
     },
-    [fotos, principalChave, limparSelecao, recarregarGaleria],
+    [fotos, principalChave, limparSelecao, recarregarGaleria, principalPendenteId, definirPrincipal],
   );
 
   const limparEstadoEnvio = useCallback(() => {
     setErroFotos(null);
     setAvisoFotos(null);
+    setPrincipalPendenteId(null);
     setResultadoIncerto(false);
     setGaleriaImagens(null);
     setGaleriaErro(null);
@@ -159,6 +173,8 @@ export function useEnvioFotosBrinquedo({
     enviandoFotos,
     erroFotos,
     avisoFotos,
+    principalPendente: principalPendenteId !== null,
+    pendenciaFotos: erroFotos !== null || resultadoIncerto || principalPendenteId !== null,
     resultadoIncerto,
     galeriaImagens,
     galeriaCarregando,
