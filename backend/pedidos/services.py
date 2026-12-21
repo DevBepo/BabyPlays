@@ -571,6 +571,21 @@ class PedidoService:
             }
 
     @staticmethod
+    def periodo_registrado(itens):
+        unico = None
+        for item in itens:
+            periodo = item.snapshot.get("periodo_locacao")
+            if not isinstance(periodo, dict):
+                return None
+            tipo = periodo.get("tipo")
+            if not isinstance(tipo, str) or tipo not in CarrinhoService.PERIODOS_LOCACAO:
+                return None
+            if unico and unico != tipo:
+                return None
+            unico = tipo
+        return unico
+
+    @staticmethod
     def _periodo_locacao_do_item(item):
         return item.snapshot.get("periodo_locacao", {}).get("tipo", "15_dias")
 
@@ -2031,15 +2046,66 @@ class GestaoAdminPedidoService:
         return None, objeto, snapshot
 
     @staticmethod
+    def _mesmas_condicoes(pedido, dados):
+        itens = list(pedido.itens.all())
+        periodo = dados.get("periodo_locacao")
+        if periodo and periodo != PedidoService.periodo_registrado(itens):
+            return False
+        if dados.get("data_inicio", pedido.data_inicio_locacao) != pedido.data_inicio_locacao:
+            return False
+        endereco = pedido.endereco_entrega_snapshot
+        for campo in ("cep", "numero", "complemento"):
+            anterior = endereco.get(campo) or ""
+            if campo == "cep":
+                anterior = "".join(c for c in anterior if c.isdigit())
+            if campo in dados and dados[campo] != anterior:
+                return False
+        if "itens" not in dados:
+            return True
+        registrados = sorted(
+            (
+                item.tipo_item,
+                item.brinquedo_id
+                or item.kit_festa_id
+                or item.snapshot.get(item.tipo_item, {}).get("id", 0),
+                item.quantidade,
+                sorted(item.snapshot.get("unidade_ids_selecionadas", [])),
+            )
+            for item in itens
+        )
+        enviados = sorted(
+            (item["tipo_item"], item["item_id"], item["quantidade"], sorted(item["unidade_ids"]))
+            for item in dados["itens"]
+        )
+        return registrados == enviados
+
+    @staticmethod
     @transaction.atomic
     def salvar_pedido_manual(pedido, dados, usuario_admin):
         criando = pedido is None
         if criando:
             pedido = Pedido(status=Pedido.Status.AGUARDANDO_ANALISE)
-        elif pedido.status != Pedido.Status.AGUARDANDO_ANALISE:
+        else:
+            pedido = Pedido.objects.select_for_update().get(pk=pedido.pk)
+        if pedido.status != Pedido.Status.AGUARDANDO_ANALISE:
             raise serializers.ValidationError(
                 {"status": "Somente pedidos em analise podem ter seus itens editados."}
             )
+
+        pedido.nome_cliente_snapshot = dados.get("nome", pedido.nome_cliente_snapshot)
+        pedido.telefone_cliente_snapshot = dados.get("telefone", pedido.telefone_cliente_snapshot)
+        pedido.email_cliente_snapshot = dados.get("email", pedido.email_cliente_snapshot)
+        pedido.observacoes_cliente = dados.get("observacoes", pedido.observacoes_cliente)
+        if not criando and GestaoAdminPedidoService._mesmas_condicoes(pedido, dados):
+            pedido.save(update_fields=[
+                "nome_cliente_snapshot", "telefone_cliente_snapshot",
+                "email_cliente_snapshot", "observacoes_cliente", "atualizado_em",
+            ])
+            GestaoAdminPedidoService._registrar(
+                pedido, usuario_admin, HistoricoPedido.Acao.STATUS_ALTERADO,
+                {"origem": "pedido_manual", "operacao": "editado"},
+            )
+            return pedido
 
         periodo = dados.get("periodo_locacao")
         inicio = dados.get("data_inicio")
@@ -2047,10 +2113,6 @@ class GestaoAdminPedidoService:
         if inicio and periodo:
             fim = inicio + timedelta(days=CarrinhoService.PERIODOS_LOCACAO[periodo]["dias"])
 
-        pedido.nome_cliente_snapshot = dados.get("nome", "")
-        pedido.telefone_cliente_snapshot = dados.get("telefone", "")
-        pedido.email_cliente_snapshot = dados.get("email", "")
-        pedido.observacoes_cliente = dados.get("observacoes", "")
         pedido.data_evento_pretendida = inicio
         pedido.data_inicio_locacao = inicio
         pedido.data_fim_locacao = fim

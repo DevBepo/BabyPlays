@@ -4329,6 +4329,104 @@ class PedidoManualAdminAPITests(APITestCase):
                 self.assertFalse(ReservaUnidade.objects.filter(pedido=pedido).exists())
                 self.assertEqual(unidade.status, UnidadeBrinquedo.Status.DISPONIVEL)
 
+    def criar_locacao(self):
+        self.brinquedo.preco_3_dias = Decimal("60.00")
+        self.brinquedo.preco_30_dias = Decimal("180.00")
+        self.brinquedo.save()
+        unidade = UnidadeBrinquedo.objects.create(
+            brinquedo=self.brinquedo, codigo="MANUAL-30",
+            status=UnidadeBrinquedo.Status.DISPONIVEL,
+        )
+        self.formulario = {
+            "nome": "Ana", "telefone": "1111", "email": "", "observacoes": "",
+            "data_inicio": "2030-01-01", "periodo_locacao": "30_dias",
+            "cep": "", "numero": "", "complemento": "",
+            "itens": [{
+                "tipo_item": "brinquedo", "item_id": self.brinquedo.id,
+                "quantidade": 1, "unidade_ids": [unidade.id],
+            }],
+        }
+        criado = self.client.post("/api/admin/pedidos/", self.formulario, format="json")
+        self.assertEqual(criado.status_code, 201, criado.data)
+        self.url = f"/api/admin/pedidos/{criado.data['id']}/"
+        self.formulario.update(cep="01001000", numero="3")
+        Pedido.objects.filter(pk=criado.data["id"]).update(
+            endereco_entrega_snapshot={"cep": "01001000", "numero": "3", "bairro": "Centro"},
+            taxa_entrega_retirada_snapshot=Decimal("20.00"),
+            total_estimado_snapshot=Decimal("200.00"),
+        )
+        self.brinquedo.preco_30_dias = Decimal("210.00")
+        self.brinquedo.save()
+        return self.client.get(self.url).json()
+
+    def test_corrigir_telefone_no_formulario_preserva_locacao(self):
+        antes = self.criar_locacao()
+        resposta = self.client.patch(
+            self.url, {**self.formulario, "modo": "manual", "telefone": "2222"}, format="json"
+        )
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        depois = self.client.get(self.url).json()
+        self.assertEqual(depois["cliente_snapshot"]["telefone"], "2222")
+        self.assertEqual(depois["valores"]["subtotal_itens_snapshot"], "180.00")
+        self.assertEqual(depois["valores"]["total_estimado_snapshot"], "200.00")
+        for campo in ("itens", "valores", "endereco_entrega", "data_inicio_locacao", "data_fim_locacao"):
+            self.assertEqual(depois[campo], antes[campo])
+        self.assertEqual(antes["periodo_locacao"], "30_dias")
+
+    def test_patch_parcial_limpa_nome_e_preserva_campos_omitidos(self):
+        antes = self.criar_locacao()
+        resposta = self.client.patch(
+            self.url, {"modo": "manual", "nome": ""}, format="json"
+        )
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        depois = self.client.get(self.url).json()
+        self.assertEqual(depois["cliente_snapshot"]["nome"], "")
+        self.assertEqual(depois["cliente_snapshot"]["telefone"], "1111")
+        for campo in ("itens", "valores", "endereco_entrega", "data_inicio_locacao", "data_fim_locacao"):
+            self.assertEqual(depois[campo], antes[campo])
+
+    def test_formulario_antigo_com_periodo_nulo_preserva_prazo_e_itens(self):
+        antes = self.criar_locacao()
+        resposta = self.client.patch(
+            self.url,
+            {**self.formulario, "modo": "manual", "periodo_locacao": None, "telefone": "3333"},
+            format="json",
+        )
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        depois = self.client.get(self.url).json()
+        self.assertEqual(depois["cliente_snapshot"]["telefone"], "3333")
+        self.assertEqual(depois["periodo_locacao"], "30_dias")
+        self.assertEqual(depois["data_fim_locacao"], "2030-01-31")
+        self.assertEqual(depois["itens"], antes["itens"])
+        self.assertEqual(depois["valores"], antes["valores"])
+
+    def test_edicao_sem_prazo_unico_nao_inventa_periodo(self):
+        for periodos in ([], [None], ["legado"], ["15_dias", "30_dias"]):
+            with self.subTest(periodos=periodos):
+                criado = self.client.post("/api/admin/pedidos/", {
+                    "itens": [
+                        {"tipo_item": "brinquedo", "item_id": self.brinquedo.id}
+                        for _ in periodos
+                    ],
+                }, format="json")
+                pedido = Pedido.objects.get(pk=criado.data["id"])
+                for item, tipo in zip(pedido.itens.all(), periodos):
+                    item.snapshot["periodo_locacao"] = {"tipo": tipo} if tipo else None
+                    if tipo == "legado":
+                        item.snapshot["periodo_locacao"] = "mensal"
+                    item.save()
+                url = f"/api/admin/pedidos/{pedido.id}/"
+                antes = self.client.get(url).json()
+                self.assertIsNone(antes["periodo_locacao"])
+                resposta = self.client.patch(
+                    url, {"modo": "manual", "telefone": "4444"}, format="json"
+                )
+                self.assertEqual(resposta.status_code, 200, resposta.data)
+                depois = self.client.get(url).json()
+                self.assertIsNone(depois["periodo_locacao"])
+                self.assertEqual(depois["itens"], antes["itens"])
+                self.assertIsNone(depois["data_fim_locacao"])
+
     def test_admin_cria_pedido_totalmente_opcional(self):
         response = self.client.post("/api/admin/pedidos/", {}, format="json")
 
