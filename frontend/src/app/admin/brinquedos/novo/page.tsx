@@ -1,8 +1,9 @@
 "use client";
 
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 
+import { BrinquedoEnvioFotosAviso } from "@/components/admin/BrinquedoEnvioFotosAviso";
 import { BrinquedoFotosSelecao } from "@/components/admin/BrinquedoFotosSelecao";
 import { InlineCategoryModal } from "@/components/admin/InlineCategoryModal";
 import { Button } from "@/components/ui/Button";
@@ -11,8 +12,10 @@ import { Checkbox } from "@/components/ui/Checkbox";
 import { Input } from "@/components/ui/Input";
 import { Select } from "@/components/ui/Select";
 import { Textarea } from "@/components/ui/TextArea";
-import { criarBrinquedo, listarCategorias, uploadImagensBrinquedo } from "@/services/catalogo";
+import { criarBrinquedo, listarCategorias } from "@/services/catalogo";
 import { getApiFieldError, isApiError } from "@/lib/api-error";
+import { confirmarDescarteFotos } from "@/lib/brinquedo-fotos";
+import { useEnvioFotosBrinquedo } from "@/hooks/useEnvioFotosBrinquedo";
 import { useSelecaoFotosBrinquedo } from "@/hooks/useSelecaoFotosBrinquedo";
 import {
   idadeFormParaMeses,
@@ -50,7 +53,14 @@ export default function NovoBrinquedo() {
   const [descricao, setDescricao] = useState("");
   const [ativo, setAtivo] = useState(true);
   const [indisponivelCatalogo, setIndisponivelCatalogo] = useState(false);
+  const [brinquedoCriadoId, setBrinquedoCriadoId] = useState<number | null>(null);
+  const salvandoRef = useRef(false);
   const selecaoFotos = useSelecaoFotosBrinquedo();
+  const envioFotos = useEnvioFotosBrinquedo({
+    fotos: selecaoFotos.fotos,
+    principalChave: selecaoFotos.principalChave,
+    limparSelecao: selecaoFotos.limparSelecao,
+  });
 
   const categoriasOptions = categorias.map((categoria) => ({
     value: String(categoria.id),
@@ -97,50 +107,124 @@ export default function NovoBrinquedo() {
     };
   }, []);
 
+  async function concluirCadastro() {
+    envioFotos.limparEstadoEnvio();
+    selecaoFotos.limparSelecao();
+    setBrinquedoCriadoId(null);
+    setErro(null);
+    router.push("/admin/brinquedos");
+  }
+
+  async function reenviarFotos() {
+    if (brinquedoCriadoId === null || envioFotos.enviandoFotos) {
+      return;
+    }
+
+    const resultado = await envioFotos.enviarFotos(brinquedoCriadoId);
+    if (resultado === "sucesso") {
+      await concluirCadastro();
+    }
+  }
+
+  function concluirSemReenviar() {
+    if (
+      !confirmarDescarteFotos(
+        selecaoFotos.fotos.length,
+        brinquedoCriadoId !== null,
+      )
+    ) {
+      return;
+    }
+    void concluirCadastro();
+  }
+
+  function descartarESair() {
+    if (
+      !confirmarDescarteFotos(
+        selecaoFotos.fotos.length,
+        brinquedoCriadoId !== null,
+      )
+    ) {
+      return;
+    }
+
+    envioFotos.limparEstadoEnvio();
+    selecaoFotos.limparSelecao();
+    setBrinquedoCriadoId(null);
+    router.push("/admin/brinquedos");
+  }
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (
+      salvandoRef.current ||
+      loading ||
+      brinquedoCriadoId !== null ||
+      envioFotos.enviandoFotos
+    ) {
+      return;
+    }
+
+    salvandoRef.current = true;
     setLoading(true);
     setErro(null);
     setFieldErrors(undefined);
 
-    try {
-      const novoBrinquedo = await criarBrinquedo({
-        nome,
-        descricao,
-        categoria: categoriaId ? Number(categoriaId) : null,
-        preco_diaria: precoDiaria || null,
-        preco_3_dias: preco3Dias || null,
-        preco_15_dias: preco15Dias || null,
-        preco_30_dias: preco30Dias || null,
-        idade_minima_meses: idadeFormParaMeses(
-          idadeMinimaValor,
-          idadeMinimaUnidade,
-        ),
-        idade_maxima_meses: idadeFormParaMeses(
-          idadeMaximaValor,
-          idadeMaximaUnidade,
-        ),
-        ativo,
-        indisponivel_catalogo: indisponivelCatalogo,
-      });
+    const payload = {
+      nome,
+      descricao,
+      categoria: categoriaId ? Number(categoriaId) : null,
+      preco_diaria: precoDiaria || null,
+      preco_3_dias: preco3Dias || null,
+      preco_15_dias: preco15Dias || null,
+      preco_30_dias: preco30Dias || null,
+      idade_minima_meses: idadeFormParaMeses(
+        idadeMinimaValor,
+        idadeMinimaUnidade,
+      ),
+      idade_maxima_meses: idadeFormParaMeses(
+        idadeMaximaValor,
+        idadeMaximaUnidade,
+      ),
+      ativo,
+      indisponivel_catalogo: indisponivelCatalogo,
+    };
 
-      const arquivos = selecaoFotos.fotos.map((foto) => foto.arquivo);
-      const principalPrimeira =
-        selecaoFotos.principalChave !== null &&
-        selecaoFotos.principalChave === selecaoFotos.fotos[0]?.chave;
-      if (arquivos.length > 0 && novoBrinquedo.id) {
-        await uploadImagensBrinquedo(novoBrinquedo.id, arquivos, principalPrimeira);
+    try {
+      let novoBrinquedo;
+      try {
+        novoBrinquedo = await criarBrinquedo(payload);
+      } catch (error: unknown) {
+        if (isApiError(error)) {
+          setErro(error.message);
+          setFieldErrors(error.fieldErrors);
+        } else {
+          setErro(
+            "Nao foi possivel confirmar se o brinquedo foi criado. Verifique a lista de brinquedos antes de tentar novamente.",
+          );
+        }
+        return;
       }
 
-      router.push("/admin/brinquedos");
+      setBrinquedoCriadoId(novoBrinquedo.id);
+
+      if (selecaoFotos.fotos.length > 0) {
+        const resultado = await envioFotos.enviarFotos(novoBrinquedo.id);
+        if (resultado !== "sucesso") {
+          return;
+        }
+      }
+
+      await concluirCadastro();
     } catch (error: unknown) {
       if (isApiError(error)) {
         setErro(error.message);
         setFieldErrors(error.fieldErrors);
       } else {
-        setErro("Ocorreu um erro ao salvar o brinquedo ou a imagem.");
+        setErro("Nao foi possivel salvar o brinquedo.");
       }
     } finally {
+      salvandoRef.current = false;
       setLoading(false);
     }
   }
@@ -154,7 +238,7 @@ export default function NovoBrinquedo() {
             Preencha os dados abaixo e anexe uma foto principal.
           </p>
         </div>
-        <Button className="w-full sm:w-auto" variant="outline" onClick={() => router.push("/admin/brinquedos")}>
+        <Button className="w-full sm:w-auto" type="button" variant="outline" onClick={descartarESair}>
           Voltar
         </Button>
       </div>
@@ -162,6 +246,27 @@ export default function NovoBrinquedo() {
       {erro ? (
         <div className="mb-6 rounded-lg border border-red-100 bg-red-50 p-4 text-red-600">
           {erro}
+        </div>
+      ) : null}
+
+      {brinquedoCriadoId !== null ? (
+        <div className="mb-6">
+          <BrinquedoEnvioFotosAviso
+            titulo={`Brinquedo #${brinquedoCriadoId} criado.`}
+            erroFotos={envioFotos.erroFotos}
+            avisoFotos={envioFotos.avisoFotos}
+            resultadoIncerto={envioFotos.resultadoIncerto}
+            galeriaImagens={envioFotos.galeriaImagens}
+            galeriaCarregando={envioFotos.galeriaCarregando}
+            galeriaErro={envioFotos.galeriaErro}
+            enviandoFotos={envioFotos.enviandoFotos}
+            podeReenviar={selecaoFotos.fotos.length > 0}
+            onReenviar={() => void reenviarFotos()}
+            onRecarregarGaleria={() =>
+              void envioFotos.recarregarGaleria(brinquedoCriadoId)
+            }
+            onConcluirSemReenviar={concluirSemReenviar}
+          />
         </div>
       ) : null}
 
@@ -369,7 +474,7 @@ export default function NovoBrinquedo() {
           </div>
 
           <div className="mt-2 flex flex-col-reverse gap-3 border-t border-zinc-100 pt-4 sm:flex-row sm:items-center sm:justify-end">
-            <Button className="w-full sm:w-auto" type="button" variant="ghost" onClick={() => router.push("/admin/brinquedos")}>
+            <Button className="w-full sm:w-auto" type="button" variant="ghost" onClick={descartarESair}>
               Cancelar
             </Button>
             <Button
@@ -377,7 +482,12 @@ export default function NovoBrinquedo() {
               variant="primary"
               className="w-full sm:w-auto"
               loading={loading}
-              disabled={loading || categoriasLoading}
+              disabled={
+                loading ||
+                categoriasLoading ||
+                brinquedoCriadoId !== null ||
+                envioFotos.enviandoFotos
+              }
             >
               Guardar brinquedo
             </Button>

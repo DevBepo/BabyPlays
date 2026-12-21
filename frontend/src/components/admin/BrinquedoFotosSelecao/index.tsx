@@ -3,7 +3,6 @@
 import Image from "next/image";
 import { useId } from "react";
 
-import { useObjectUrl } from "@/hooks/useObjectUrl";
 import type { FotoPendente } from "@/hooks/useSelecaoFotosBrinquedo";
 
 type PreviewFotoPendenteProps = {
@@ -23,7 +22,7 @@ function PreviewFotoPendente({
   onRemover,
   onDefinirPrincipal,
 }: PreviewFotoPendenteProps) {
-  const url = useObjectUrl(foto.arquivo);
+  const url = foto.url;
 
   return (
     <div
