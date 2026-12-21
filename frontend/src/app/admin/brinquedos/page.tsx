@@ -1153,7 +1153,7 @@ export default function ListaBrinquedosAdmin() {
                     onAdicionar={selecaoFotos.adicionarArquivos}
                     onRemover={selecaoFotos.removerFoto}
                     onDefinirPrincipal={selecaoFotos.definirPrincipal}
-                    disabled={salvando}
+                    disabled={salvando || envioFotos.enviandoFotos}
                     vazioTexto={
                       brinquedoAtual
                         ? "Nenhuma foto nova selecionada."

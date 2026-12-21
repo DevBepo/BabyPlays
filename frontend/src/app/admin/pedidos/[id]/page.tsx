@@ -721,7 +721,7 @@ export default function DetalhePedidoPage() {
                   <Field label="Contrato" value={`#${pedido.aceite_contrato.contrato}`} />
                   <Field label="Titulo aceito" value={pedido.aceite_contrato.titulo_aceito} />
                   <Field label="Versao aceita" value={pedido.aceite_contrato.versao_aceita} />
-                  <Field label="Canal" value={pedido.aceite_contrato.canal || "N?o informado"} />
+                  <Field label="Canal" value={pedido.aceite_contrato.canal || "Não informado"} />
                   {pedido.aceite_contrato.operador && (
                     <Field label="Operador" value={`#${pedido.aceite_contrato.operador}`} />
                   )}
@@ -742,12 +742,8 @@ export default function DetalhePedidoPage() {
                   key={pedido.id}
                   pedidoId={pedido.id}
                   onRegistrado={async () => {
-                    try {
-                      setPedido(await obterAdminPedido(pedido.id));
-                      setSuccessMessage("Aceite registrado. O status do pedido foi mantido.");
-                    } catch {
-                      setError("Aceite registrado. Recarregue a p?gina para atualizar o pedido.");
-                    }
+                    setPedido(await obterAdminPedido(pedido.id));
+                    setSuccessMessage("Aceite registrado. O status do pedido foi mantido.");
                   }}
                 />
               ) : (

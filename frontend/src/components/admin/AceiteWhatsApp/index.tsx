@@ -15,13 +15,27 @@ export function AceiteWhatsApp({ pedidoId, onRegistrado }: Props) {
   const [ocupado, setOcupado] = useState(false);
   const [erro, setErro] = useState("");
 
+  const [registrado, setRegistrado] = useState(false);
+
+  async function atualizarPedido() {
+    setErro("");
+    setOcupado(true);
+    try {
+      await onRegistrado();
+    } catch {
+      setErro("Não foi possível atualizar o pedido.");
+    } finally {
+      setOcupado(false);
+    }
+  }
+
   async function consultar() {
     setOcupado(true);
     setErro("");
     try {
       setContrato(await obterAdminContrato());
     } catch {
-      setErro("N?o foi poss?vel consultar o contrato vigente.");
+      setErro("Não foi possível consultar o contrato vigente.");
     } finally {
       setOcupado(false);
     }
@@ -33,13 +47,24 @@ export function AceiteWhatsApp({ pedidoId, onRegistrado }: Props) {
     try {
       await registrarAceiteWhatsApp(pedidoId, contrato);
     } catch {
-      setErro("N?o foi poss?vel registrar o aceite. Confira o pedido e a vers?o vigente.");
+      setErro("Não foi possível registrar o aceite. Confira o pedido e a versão vigente.");
       setContrato(null);
       setDeclarado(false);
       setOcupado(false);
       return;
     }
-    await onRegistrado();
+    setRegistrado(true);
+    await atualizarPedido();
+  }
+
+  if (registrado) {
+    return (
+      <div className="space-y-3 text-sm">
+        <p role="status">Aceite registrado.</p>
+        {erro && <p role="alert">{erro}</p>}
+        <Button loading={ocupado} onClick={atualizarPedido}>Atualizar pedido</Button>
+      </div>
+    );
   }
 
   return (
@@ -54,14 +79,14 @@ export function AceiteWhatsApp({ pedidoId, onRegistrado }: Props) {
         </>
       ) : (
         <>
-          <h3 className="font-semibold">{contrato.titulo} ? Vers?o {contrato.versao}</h3>
+          <h3 className="font-semibold">{contrato.titulo} — Versão {contrato.versao}</h3>
           <div className="max-h-64 overflow-auto whitespace-pre-wrap rounded border p-3">
             {contrato.texto}
           </div>
           <label className="flex items-start gap-2">
             <input type="checkbox" checked={declarado} disabled={ocupado}
               onChange={(event) => setDeclarado(event.target.checked)} />
-            Declaro que recebi pelo WhatsApp a concord?ncia do cliente com a vers?o {contrato.versao} deste contrato.
+            Declaro que recebi pelo WhatsApp a concordância do cliente com a versão {contrato.versao} deste contrato.
           </label>
           <Button loading={ocupado} disabled={!declarado || !contrato.atualizado_em} onClick={registrar}>
             Registrar aceite por WhatsApp

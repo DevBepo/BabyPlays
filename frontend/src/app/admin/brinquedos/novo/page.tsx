@@ -288,7 +288,7 @@ export default function NovoBrinquedo() {
                 onAdicionar={selecaoFotos.adicionarArquivos}
                 onRemover={selecaoFotos.removerFoto}
                 onDefinirPrincipal={selecaoFotos.definirPrincipal}
-                disabled={loading}
+                disabled={loading || envioFotos.enviandoFotos}
                 vazioTexto="Nenhuma foto selecionada."
               />
             </div>
