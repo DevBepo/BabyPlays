@@ -1090,7 +1090,7 @@ class ContratoService:
     @transaction.atomic
     def registrar_aceite(request, pedido_id, dados):
         pedido = (
-            Pedido.objects.select_for_update()
+            Pedido.objects.select_for_update(of=("self",))
             .select_related("usuario", "cliente")
             .get(id=ContratoService.obter_pedido_do_request(request, pedido_id).id)
         )
