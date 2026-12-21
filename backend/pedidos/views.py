@@ -1,8 +1,6 @@
-from django.db import transaction
 from django.db.models import Count, Exists, OuterRef, Q
 from django.shortcuts import get_object_or_404
 from django.utils.dateparse import parse_date
-from django.utils import timezone
 from rest_framework import status
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
@@ -440,17 +438,6 @@ class AdminContratoView(APIView):
     def get_contrato(self):
         return Contrato.objects.filter(ativo=True).first()
 
-    def gerar_versao(self):
-        base = timezone.localtime().strftime("%Y%m%d%H%M%S")
-        versao = f"admin-{base}"
-        contador = 2
-
-        while Contrato.objects.filter(versao=versao).exists():
-            versao = f"admin-{base}-{contador}"
-            contador += 1
-
-        return versao
-
     def get(self, request):
         contrato = self.get_contrato()
         if not contrato:
@@ -466,62 +453,11 @@ class AdminContratoView(APIView):
     def patch(self, request):
         return self.salvar(request, partial=True)
 
-    @transaction.atomic
     def salvar(self, request, partial):
-        contrato = Contrato.objects.select_for_update().filter(ativo=True).first()
-        serializer = AdminContratoSerializer(
-            contrato,
-            data=request.data,
-            partial=partial,
-        )
-        serializer.is_valid(raise_exception=True)
-        dados = serializer.validated_data
-
-        if contrato and contrato.aceites.exists():
-            titulo = dados.get("titulo", contrato.titulo)
-            versao = dados.get("versao", contrato.versao)
-            texto = dados.get("texto", contrato.texto)
-            houve_mudanca = (
-                titulo != contrato.titulo
-                or versao != contrato.versao
-                or texto != contrato.texto
-            )
-            if not houve_mudanca:
-                return Response(AdminContratoSerializer(contrato).data)
-
-            versao = dados.get("versao") or self.gerar_versao()
-            if Contrato.objects.filter(versao=versao).exclude(pk=contrato.pk).exists():
-                return Response(
-                    {"versao": "Ja existe um contrato com esta versao."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-
-            contrato.ativo = False
-            contrato.full_clean()
-            contrato.save(update_fields=["ativo", "atualizado_em"])
-            novo_contrato = Contrato(
-                titulo=titulo,
-                versao=versao,
-                texto=texto,
-                ativo=True,
-            )
-            novo_contrato.full_clean()
-            novo_contrato.save()
-            return Response(
-                AdminContratoSerializer(novo_contrato).data,
-                status=status.HTTP_201_CREATED,
-            )
-
-        if contrato:
-            serializer.save(ativo=True)
-            return Response(AdminContratoSerializer(contrato).data)
-
-        if not dados.get("versao"):
-            serializer.validated_data["versao"] = self.gerar_versao()
-        novo_contrato = serializer.save(ativo=True)
+        contrato, criado = ContratoService.salvar_admin(request.data, partial=partial)
         return Response(
-            AdminContratoSerializer(novo_contrato).data,
-            status=status.HTTP_201_CREATED,
+            AdminContratoSerializer(contrato).data,
+            status=status.HTTP_201_CREATED if criado else status.HTTP_200_OK,
         )
 
 

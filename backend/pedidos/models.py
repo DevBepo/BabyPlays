@@ -403,7 +403,11 @@ class Contrato(models.Model):
 
 
 class AceiteContrato(models.Model):
-    canal = models.CharField(max_length=20, blank=True, default="")
+    class Canal(models.TextChoices):
+        SITE = "site", "Site"
+        WHATSAPP = "whatsapp", "WhatsApp"
+
+    canal = models.CharField(max_length=20, choices=Canal.choices, blank=True, default="")
     operador = models.ForeignKey(
         settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT,
     )
@@ -447,6 +451,15 @@ class AceiteContrato(models.Model):
 
     class Meta:
         ordering = ("-aceito_em", "-id")
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(canal__in=["", "site"], operador__isnull=True)
+                    | models.Q(canal="whatsapp", operador__isnull=False)
+                ),
+                name="aceite_canal_operador_valido",
+            ),
+        ]
         verbose_name = "Aceite de contrato"
         verbose_name_plural = "Aceites de contrato"
 

@@ -766,7 +766,6 @@ class PedidoService:
         raise serializers.ValidationError({"carrinho": "Tipo de item invalido."})
 
     @staticmethod
-    @transaction.atomic
     def converter_carrinho(
         carrinho,
         dados_cliente,
@@ -791,6 +790,18 @@ class PedidoService:
             },
         )
 
+        if carrinho.usuario_id != usuario.id:
+            raise serializers.ValidationError(
+                {"carrinho": "Carrinho nao pertence ao usuario autenticado."}
+            )
+        calculo_taxa = PedidoService._calcular_taxa_entrega(dados_cliente, taxa_service)
+        return PedidoService._gravar_checkout(
+            carrinho, dados_cliente, usuario, request, contrato, calculo_taxa,
+        )
+
+    @staticmethod
+    @transaction.atomic
+    def _gravar_checkout(carrinho, dados_cliente, usuario, request, contrato, calculo_taxa):
         carrinho = (
             Carrinho.objects.select_for_update()
             .get(id=carrinho.id)
@@ -845,10 +856,6 @@ class PedidoService:
         subtotal = sum(
             (item.subtotal_snapshot for item in itens),
             Decimal("0.00"),
-        )
-        calculo_taxa = PedidoService._calcular_taxa_entrega(
-            dados_cliente,
-            taxa_service=taxa_service,
         )
         taxa_entrega = calculo_taxa.get("taxa")
         if taxa_entrega is not None and Decimal(taxa_entrega) > 0:
@@ -914,7 +921,14 @@ class PedidoService:
         carrinho.status = Carrinho.Status.CONVERTIDO
         carrinho.save(update_fields=["status", "atualizado_em"])
 
-        ContratoService.registrar_aceite_do_pedido(pedido, contrato, request)
+        vigente = Contrato.objects.select_for_update().filter(
+            pk=contrato.pk, ativo=True, atualizado_em=contrato.atualizado_em,
+        ).first()
+        if vigente is None:
+            raise serializers.ValidationError({
+                "contrato_id": "Contrato alterado. Confira o texto vigente.",
+            })
+        ContratoService.registrar_aceite_do_pedido(pedido, vigente, request)
 
         return pedido
 
@@ -1011,8 +1025,72 @@ class ContratoVigenteAusenteError(Exception):
 
 class ContratoService:
     @staticmethod
-    def obter_contrato_vigente():
-        contrato = Contrato.objects.filter(ativo=True).first()
+    def gerar_versao():
+        base = timezone.localtime().strftime("%Y%m%d%H%M%S")
+        versao = f"admin-{base}"
+        contador = 2
+
+        while Contrato.objects.filter(versao=versao).exists():
+            versao = f"admin-{base}-{contador}"
+            contador += 1
+
+        return versao
+
+    @staticmethod
+    @transaction.atomic
+    def salvar_admin(dados_recebidos, *, partial):
+        from .serializers import AdminContratoSerializer
+
+        contrato = Contrato.objects.select_for_update().filter(ativo=True).first()
+        serializer = AdminContratoSerializer(
+            contrato,
+            data=dados_recebidos,
+            partial=partial,
+        )
+        serializer.is_valid(raise_exception=True)
+        dados = serializer.validated_data
+
+        if contrato and contrato.aceites.exists():
+            titulo = dados.get("titulo", contrato.titulo)
+            versao = dados.get("versao", contrato.versao)
+            texto = dados.get("texto", contrato.texto)
+            houve_mudanca = (
+                titulo != contrato.titulo
+                or versao != contrato.versao
+                or texto != contrato.texto
+            )
+            if not houve_mudanca:
+                return contrato, False
+
+            versao = dados.get("versao") or ContratoService.gerar_versao()
+            if Contrato.objects.filter(versao=versao).exists():
+                raise serializers.ValidationError({"versao": "Ja existe um contrato com esta versao."})
+
+            contrato.ativo = False
+            contrato.full_clean()
+            contrato.save(update_fields=["ativo", "atualizado_em"])
+            novo_contrato = Contrato(
+                titulo=titulo,
+                versao=versao,
+                texto=texto,
+                ativo=True,
+            )
+            novo_contrato.full_clean()
+            novo_contrato.save()
+            return novo_contrato, True
+
+        if contrato:
+            return serializer.save(ativo=True), False
+
+        versao = dados.get("versao") or ContratoService.gerar_versao()
+        return serializer.save(ativo=True, versao=versao), True
+
+    @staticmethod
+    def obter_contrato_vigente(*, bloquear=False):
+        contratos = Contrato.objects.filter(ativo=True)
+        if bloquear:
+            contratos = contratos.select_for_update()
+        contrato = contratos.first()
         if not contrato:
             raise ContratoVigenteAusenteError("Contrato vigente indisponivel.")
         return contrato
@@ -1074,7 +1152,7 @@ class ContratoService:
     @staticmethod
     def registrar_aceite_do_pedido(pedido, contrato, request=None, *, operador=None):
         aceite = AceiteContrato(
-            canal="whatsapp" if operador else "site",
+            canal=AceiteContrato.Canal.WHATSAPP if operador else AceiteContrato.Canal.SITE,
             operador=operador,
             pedido=pedido,
             contrato=contrato,
@@ -1119,7 +1197,7 @@ class ContratoService:
             .select_related("usuario", "cliente")
             .get(id=ContratoService.obter_pedido_do_request(request, pedido_id).id)
         )
-        contrato = ContratoService.obter_contrato_vigente()
+        contrato = ContratoService.obter_contrato_vigente(bloquear=True)
 
         if hasattr(pedido, "aceite_contrato"):
             raise serializers.ValidationError(
@@ -2030,21 +2108,29 @@ class GestaoAdminPedidoService:
         return None, objeto, snapshot
 
     @staticmethod
-    def _atualizar_frete_manual(pedido, dados):
-        endereco = pedido.endereco_entrega_snapshot or {}
+    def _cotar_frete_manual(endereco, dados):
         anterior = {k: endereco.get(k) or "" for k in ("cep", "numero", "complemento")}
         anterior["cep"] = "".join(c for c in anterior["cep"] if c.isdigit())
         dados = {k: dados.get(k, valor) for k, valor in anterior.items()}
         if dados == anterior:
+            return None
+        calculo = None
+        if dados["cep"] and dados["numero"]:
+            calculo = PedidoService._calcular_taxa_entrega(dados)
+        return dados, calculo
+
+    @staticmethod
+    def _atualizar_frete_manual(pedido, cotacao):
+        if cotacao is None:
             return False
+        dados, calculo = cotacao
         pedido.endereco_entrega_snapshot = {k: v for k, v in dados.items() if v}
         pedido.taxa_entrega_status_snapshot = Pedido.StatusTaxaEntrega.A_CONFIRMAR
         pedido.distancia_ida_km_snapshot = None
         pedido.distancia_total_km_snapshot = None
         pedido.valor_por_km_snapshot = None
         pedido.taxa_entrega_retirada_snapshot = None
-        if dados["cep"] and dados["numero"]:
-            calculo = PedidoService._calcular_taxa_entrega(dados)
+        if calculo is not None:
             pedido.endereco_entrega_snapshot = calculo["endereco_interpretado"]
             pedido.distancia_ida_km_snapshot = calculo["distancia_ida_km"]
             pedido.distancia_total_km_snapshot = calculo["distancia_total_km"]
@@ -2086,8 +2172,16 @@ class GestaoAdminPedidoService:
         }
 
     @staticmethod
-    @transaction.atomic
     def salvar_pedido_manual(pedido, dados, usuario_admin):
+        endereco = (pedido.endereco_entrega_snapshot or {}) if pedido else {}
+        cotacao = GestaoAdminPedidoService._cotar_frete_manual(endereco, dados)
+        return GestaoAdminPedidoService._gravar_pedido_manual(
+            pedido, dados, usuario_admin, endereco, cotacao,
+        )
+
+    @staticmethod
+    @transaction.atomic
+    def _gravar_pedido_manual(pedido, dados, usuario_admin, endereco, cotacao):
         criando = pedido is None
         if criando:
             pedido = Pedido(
@@ -2096,6 +2190,10 @@ class GestaoAdminPedidoService:
             )
         else:
             pedido = Pedido.objects.select_for_update().get(pk=pedido.pk)
+            if (pedido.endereco_entrega_snapshot or {}) != endereco:
+                raise serializers.ValidationError({
+                    "endereco": "Endereco alterado. Recarregue o pedido e tente novamente.",
+                })
         if pedido.status != Pedido.Status.AGUARDANDO_ANALISE:
             raise serializers.ValidationError(
                 {"status": "Somente pedidos em analise podem ter seus itens editados."}
@@ -2105,7 +2203,7 @@ class GestaoAdminPedidoService:
         pedido.telefone_cliente_snapshot = dados.get("telefone", pedido.telefone_cliente_snapshot)
         pedido.email_cliente_snapshot = dados.get("email", pedido.email_cliente_snapshot)
         pedido.observacoes_cliente = dados.get("observacoes", pedido.observacoes_cliente)
-        mudou_frete = GestaoAdminPedidoService._atualizar_frete_manual(pedido, dados)
+        mudou_frete = GestaoAdminPedidoService._atualizar_frete_manual(pedido, cotacao)
         anteriores = [] if criando else list(pedido.itens.all())
         registrado = PedidoService.periodo_registrado(anteriores)
         periodo = dados.get("periodo_locacao") or registrado
@@ -2377,7 +2475,9 @@ class GestaoAdminPedidoService:
                 OperacaoLocacaoService.iniciar_locacao(pedido, usuario_admin)
             pedido = Pedido.objects.get(pk=pedido.pk)
             if ordem[pedido.status] < ordem[Pedido.Status.RETIRADO] <= ordem[novo_status]:
-                OperacaoLocacaoService.registrar_retirada(pedido, usuario_admin)
+                OperacaoLocacaoService.registrar_retirada(
+                    pedido, usuario_admin, status_origem=anterior,
+                )
                 return Pedido.objects.get(pk=pedido.pk)
 
         pedido = Pedido.objects.get(pk=pedido.pk)
@@ -2555,7 +2655,7 @@ class OperacaoLocacaoService:
 
     @staticmethod
     @transaction.atomic
-    def registrar_retirada(pedido, usuario_admin):
+    def registrar_retirada(pedido, usuario_admin, *, status_origem=Pedido.Status.EM_LOCACAO):
         pedido = (
             Pedido.objects.select_for_update()
             .prefetch_related("itens")
@@ -2593,7 +2693,7 @@ class OperacaoLocacaoService:
         GestaoAdminPedidoService._registrar(
             pedido, usuario_admin, HistoricoPedido.Acao.STATUS_ALTERADO,
             {
-                "anterior": Pedido.Status.EM_LOCACAO,
+                "anterior": status_origem,
                 "novo": pedido.status,
                 "unidades": [{"id": u.pk, "status": u.status} for u in unidades_atualizadas],
             },

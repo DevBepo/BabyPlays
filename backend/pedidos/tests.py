@@ -1608,6 +1608,39 @@ class CarrinhoAPITests(APITestCase):
         self.assertEqual(aceite.contrato_versao_snapshot, contrato.versao)
         self.assertEqual(aceite.contrato_texto_snapshot, contrato.texto)
 
+    def test_checkout_recusa_contrato_alterado_durante_cotacao(self):
+        contrato = self.criar_contrato()
+        self.adicionar_brinquedo()
+
+        class TaxaComAlteracao(FakeTaxaEntregaRetiradaService):
+            def calcular(self, **kwargs):
+                contrato.texto = "Novo texto"
+                contrato.save()
+                return super().calcular(**kwargs)
+
+        resposta = self.converter_carrinho_em_pedido(
+            contrato=contrato, taxa_service=TaxaComAlteracao(),
+        )
+        self.assertEqual(resposta.status_code, 400)
+        self.assertFalse(Pedido.objects.exists())
+        self.assertFalse(AceiteContrato.objects.exists())
+
+    def test_checkout_recusa_contrato_desativado_durante_cotacao(self):
+        contrato = self.criar_contrato()
+        self.adicionar_brinquedo()
+
+        class TaxaComDesativacao(FakeTaxaEntregaRetiradaService):
+            def calcular(self, **kwargs):
+                contrato.ativo = False
+                contrato.save()
+                return super().calcular(**kwargs)
+
+        resposta = self.converter_carrinho_em_pedido(
+            contrato=contrato, taxa_service=TaxaComDesativacao(),
+        )
+        self.assertEqual(resposta.status_code, 400)
+        self.assertFalse(Pedido.objects.exists())
+
     def test_pedido_nasce_com_status_aguardando_analise(self):
         self.adicionar_brinquedo()
 
@@ -1796,6 +1829,22 @@ class CarrinhoAPITests(APITestCase):
         self.assertNotIn("contrato_texto_snapshot", response.data)
         self.assertNotIn("ip", response.data)
 
+    def test_aceite_direto_bloqueia_contrato_vigente(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        if not connection.features.has_select_for_update:
+            self.skipTest("Banco sem bloqueio de linha")
+        contrato = self.criar_contrato()
+        pedido_id = self.criar_pedido_legado_sem_aceite(contrato)
+        with CaptureQueriesContext(connection) as consultas:
+            resposta = self.aceitar_contrato(pedido_id, contrato=contrato)
+        self.assertEqual(resposta.status_code, 201)
+        self.assertTrue(any(
+            'FROM "pedidos_contrato"' in q["sql"] and "FOR UPDATE" in q["sql"]
+            for q in consultas
+        ))
+
     def test_ip_invalido_do_proxy_nao_causa_erro_500_no_aceite(self):
         contrato = self.criar_contrato()
         pedido_id = self.criar_pedido_legado_sem_aceite(contrato)
@@ -1904,6 +1953,17 @@ class CarrinhoAPITests(APITestCase):
 
 
 class PedidoAdminAPITests(APITestCase):
+    def test_sem_saida_fisica_exige_booleano_json(self):
+        from .serializers import AlterarStatusPedidoAdminSerializer
+
+        for valor in ("true", "false", 1, 0, [], {}, None):
+            with self.subTest(valor=valor):
+                serializer = AlterarStatusPedidoAdminSerializer(data={
+                    "status": Pedido.Status.CONFIRMADO, "sem_saida_fisica": valor,
+                })
+                self.assertFalse(serializer.is_valid())
+                self.assertIn("sem_saida_fisica", serializer.errors)
+
     lista_url = "/api/admin/pedidos/"
 
     def setUp(self):
@@ -4512,6 +4572,18 @@ class ReservaUnidadesPedidoAdminTests(APITestCase):
         )
         self.assertEqual(item.pedido, self.pedido)
 
+    def test_salto_para_retirado_registra_origem_uma_vez(self):
+        self.autenticar_admin()
+        self.preparar_pedido_confirmado()
+        resposta = self.client.post(
+            f"/api/admin/pedidos/{self.pedido.pk}/alterar-status/",
+            {"status": "retirado"}, format="json",
+        )
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        dados = self.pedido.historico.get().dados
+        self.assertEqual(dados["anterior"], "confirmado")
+        self.assertEqual(dados["novo"], "retirado")
+
     def test_admin_registra_retirada_de_pedido_em_locacao(self):
         self.autenticar_admin()
         item, unidade, reserva = self.preparar_pedido_em_locacao()
@@ -4776,6 +4848,18 @@ class PedidoManualAdminAPITests(APITestCase):
         self.assertEqual(self.client.post(url + "aceite-whatsapp/", dados, format="json").status_code, 400)
         self.assertEqual(self.client.get(url).data["aceite_contrato"], aceite)
 
+    def test_banco_restringe_canal_e_operador_do_aceite(self):
+        contrato = Contrato.objects.create(titulo="Contrato", versao="v1", texto="Texto", ativo=True)
+        pedido = self.client.post("/api/admin/pedidos/", {}, format="json").data
+        aceite = AceiteContrato.objects.create(
+            pedido_id=pedido["id"], contrato=contrato, aceito_em=timezone.now(),
+            contrato_versao_snapshot="v1", contrato_texto_snapshot="Texto",
+        )
+        self.assertEqual(aceite.canal, "")
+        for canal, operador in (("outro", None), ("whatsapp", None), ("site", self.admin)):
+            with self.subTest(canal=canal), self.assertRaises(IntegrityError), transaction.atomic():
+                AceiteContrato.objects.filter(pk=aceite.pk).update(canal=canal, operador=operador)
+
     def test_whatsapp_permite_confirmacao_posterior_sem_alterar_aceite(self):
         self.criar_locacao()
         Contrato.objects.create(titulo="Contrato", versao="v1", texto="Texto", ativo=True)
@@ -4858,6 +4942,23 @@ class PedidoManualAdminAPITests(APITestCase):
         self.brinquedo.preco_30_dias = Decimal("210.00")
         self.brinquedo.save()
         return self.client.get(self.url).json()
+
+    def test_frete_manual_nao_sobrescreve_endereco_alterado_durante_consulta(self):
+        antes = self.criar_locacao()
+
+        def buscar(cep):
+            Pedido.objects.filter(pk=antes["id"]).update(
+                endereco_entrega_snapshot={"cep": "01001000", "numero": "99"},
+            )
+            return {"cep": cep, "logradouro": "Rua A", "bairro": "Centro",
+                    "cidade": "Cidade", "uf": "SP"}
+
+        with patch("entregas.providers.CepProvider.buscar", side_effect=buscar):
+            resposta = self.client.patch(self.url, {
+                "modo": "manual", "complemento": "Casa",
+            }, format="json")
+        self.assertEqual(resposta.status_code, 400)
+        self.assertEqual(self.client.get(self.url).data["endereco_entrega"]["numero"], "99")
 
     def test_inicio_desloca_fim_sem_recotar(self):
         antes = self.criar_locacao()

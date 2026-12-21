@@ -679,6 +679,11 @@ class AlterarStatusPedidoAdminSerializer(serializers.Serializer):
     sem_saida_fisica = serializers.JSONField(required=False, default=False)
     status = serializers.ChoiceField(choices=Pedido.Status.choices)
 
+    def validate_sem_saida_fisica(self, valor):
+        if not isinstance(valor, bool):
+            raise serializers.ValidationError("Informe um booleano JSON.")
+        return valor
+
 
 class ItemPedidoManualAdminSerializer(serializers.Serializer):
     tipo_item = serializers.ChoiceField(
