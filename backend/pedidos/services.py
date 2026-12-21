@@ -18,7 +18,7 @@ from catalogo.models import (
     UnidadeBrinquedo,
 )
 from catalogo.serializers import ValidarSelecaoKitPersonalizavelSerializer
-from catalogo.services import BrinquedoService, KitPersonalizavelService
+from catalogo.services import BrinquedoService, DisponibilidadeService, KitPersonalizavelService
 from entregas.providers import (
     CepInvalidoError,
     CepNaoEncontradoError,
@@ -571,6 +571,21 @@ class PedidoService:
             }
 
     @staticmethod
+    def periodo_registrado(itens):
+        unico = None
+        for item in itens:
+            periodo = item.snapshot.get("periodo_locacao")
+            if not isinstance(periodo, dict):
+                return None
+            tipo = periodo.get("tipo")
+            if not isinstance(tipo, str) or tipo not in CarrinhoService.PERIODOS_LOCACAO:
+                return None
+            if unico and unico != tipo:
+                return None
+            unico = tipo
+        return unico
+
+    @staticmethod
     def _periodo_locacao_do_item(item):
         return item.snapshot.get("periodo_locacao", {}).get("tipo", "15_dias")
 
@@ -628,15 +643,9 @@ class PedidoService:
                 1
                 for dedicacao in item_kit.unidades_dedicadas.all()
                 if dedicacao.unidade.status == UnidadeBrinquedo.Status.DISPONIVEL
-                and (
-                    not data_inicio
-                    or not data_fim
-                    or not dedicacao.unidade.reservas.filter(
-                        status=ReservaUnidade.Status.ATIVA,
-                        data_inicio__lt=data_fim,
-                        data_fim__gt=data_inicio,
-                    ).exists()
-                )
+                and not DisponibilidadeService.conflitos(data_inicio, data_fim).filter(
+                    unidade_brinquedo=dedicacao.unidade,
+                ).exists()
             )
             quantidade_necessaria = item_kit.quantidade * quantidade
             if unidades_disponiveis < quantidade_necessaria:
@@ -1326,40 +1335,11 @@ class ReservaPedidoService:
             ).filter(
                 dedicada_ao_kit=True,
             )
-        if data_inicio and data_fim:
-            queryset = queryset.exclude(
-                Q(
-                    reservas__status=ReservaUnidade.Status.ATIVA,
-                    reservas__data_inicio__isnull=True,
-                )
-                | Q(
-                    reservas__status=ReservaUnidade.Status.ATIVA,
-                    reservas__data_fim__isnull=True,
-                )
-                | Q(
-                    reservas__status=ReservaUnidade.Status.ATIVA,
-                    reservas__data_inicio__lt=data_fim,
-                    reservas__data_fim__gt=data_inicio,
-                )
-            )
-        else:
-            queryset = queryset.exclude(
-                reservas__status=ReservaUnidade.Status.ATIVA
-            )
+        # Reconsultar reservas depois de obter os bloqueios, em um novo snapshot.
         unidades = list(queryset.order_by("id"))
-        if not unidades:
-            return []
-
-        bloqueios = ReservaUnidade.objects.filter(
+        bloqueios = DisponibilidadeService.conflitos(data_inicio, data_fim).filter(
             unidade_brinquedo_id__in=[unidade.id for unidade in unidades],
-            status=ReservaUnidade.Status.ATIVA,
         )
-        if data_inicio and data_fim:
-            bloqueios = bloqueios.filter(
-                Q(data_inicio__isnull=True)
-                | Q(data_fim__isnull=True)
-                | Q(data_inicio__lt=data_fim, data_fim__gt=data_inicio)
-            )
         unidade_ids_bloqueadas = set(
             bloqueios.values_list("unidade_brinquedo_id", flat=True)
         )
@@ -2016,18 +1996,9 @@ class GestaoAdminPedidoService:
                             )
                         }
                     )
-                bloqueios = ReservaUnidade.objects.filter(
-                    unidade_brinquedo_id__in=unidade_ids,
-                    status=ReservaUnidade.Status.ATIVA,
-                )
-                inicio = dados.get("data_inicio")
-                fim = dados.get("data_fim")
-                if inicio and fim:
-                    bloqueios = bloqueios.filter(
-                        Q(data_inicio__isnull=True)
-                        | Q(data_fim__isnull=True)
-                        | Q(data_inicio__lt=fim, data_fim__gt=inicio)
-                    )
+                bloqueios = DisponibilidadeService.conflitos(
+                    dados.get("data_inicio"), dados.get("data_fim")
+                ).filter(unidade_brinquedo_id__in=unidade_ids)
                 if bloqueios.exists():
                     raise serializers.ValidationError(
                         {"itens": "Uma ou mais unidades selecionadas ja estao reservadas."}
@@ -2053,15 +2024,66 @@ class GestaoAdminPedidoService:
         return None, objeto, snapshot
 
     @staticmethod
+    def _mesmas_condicoes(pedido, dados):
+        itens = list(pedido.itens.all())
+        periodo = dados.get("periodo_locacao")
+        if periodo and periodo != PedidoService.periodo_registrado(itens):
+            return False
+        if dados.get("data_inicio", pedido.data_inicio_locacao) != pedido.data_inicio_locacao:
+            return False
+        endereco = pedido.endereco_entrega_snapshot
+        for campo in ("cep", "numero", "complemento"):
+            anterior = endereco.get(campo) or ""
+            if campo == "cep":
+                anterior = "".join(c for c in anterior if c.isdigit())
+            if campo in dados and dados[campo] != anterior:
+                return False
+        if "itens" not in dados:
+            return True
+        registrados = sorted(
+            (
+                item.tipo_item,
+                item.brinquedo_id
+                or item.kit_festa_id
+                or item.snapshot.get(item.tipo_item, {}).get("id", 0),
+                item.quantidade,
+                sorted(item.snapshot.get("unidade_ids_selecionadas", [])),
+            )
+            for item in itens
+        )
+        enviados = sorted(
+            (item["tipo_item"], item["item_id"], item["quantidade"], sorted(item["unidade_ids"]))
+            for item in dados["itens"]
+        )
+        return registrados == enviados
+
+    @staticmethod
     @transaction.atomic
     def salvar_pedido_manual(pedido, dados, usuario_admin):
         criando = pedido is None
         if criando:
             pedido = Pedido(status=Pedido.Status.AGUARDANDO_ANALISE)
-        elif pedido.status != Pedido.Status.AGUARDANDO_ANALISE:
+        else:
+            pedido = Pedido.objects.select_for_update().get(pk=pedido.pk)
+        if pedido.status != Pedido.Status.AGUARDANDO_ANALISE:
             raise serializers.ValidationError(
                 {"status": "Somente pedidos em analise podem ter seus itens editados."}
             )
+
+        pedido.nome_cliente_snapshot = dados.get("nome", pedido.nome_cliente_snapshot)
+        pedido.telefone_cliente_snapshot = dados.get("telefone", pedido.telefone_cliente_snapshot)
+        pedido.email_cliente_snapshot = dados.get("email", pedido.email_cliente_snapshot)
+        pedido.observacoes_cliente = dados.get("observacoes", pedido.observacoes_cliente)
+        if not criando and GestaoAdminPedidoService._mesmas_condicoes(pedido, dados):
+            pedido.save(update_fields=[
+                "nome_cliente_snapshot", "telefone_cliente_snapshot",
+                "email_cliente_snapshot", "observacoes_cliente", "atualizado_em",
+            ])
+            GestaoAdminPedidoService._registrar(
+                pedido, usuario_admin, HistoricoPedido.Acao.STATUS_ALTERADO,
+                {"origem": "pedido_manual", "operacao": "editado"},
+            )
+            return pedido
 
         periodo = dados.get("periodo_locacao")
         inicio = dados.get("data_inicio")
@@ -2069,10 +2091,6 @@ class GestaoAdminPedidoService:
         if inicio and periodo:
             fim = inicio + timedelta(days=CarrinhoService.PERIODOS_LOCACAO[periodo]["dias"])
 
-        pedido.nome_cliente_snapshot = dados.get("nome", "")
-        pedido.telefone_cliente_snapshot = dados.get("telefone", "")
-        pedido.email_cliente_snapshot = dados.get("email", "")
-        pedido.observacoes_cliente = dados.get("observacoes", "")
         pedido.data_evento_pretendida = inicio
         pedido.data_inicio_locacao = inicio
         pedido.data_fim_locacao = fim
@@ -2148,6 +2166,23 @@ class GestaoAdminPedidoService:
         return pedido
 
     @staticmethod
+    def _reservas_para_alterar_periodo(pedido):
+        reservas = list(
+            ReservaUnidade.objects.select_for_update()
+            .filter(pedido=pedido, status=ReservaUnidade.Status.ATIVA)
+            .order_by("pk")
+        )
+        unidades = UnidadeBrinquedo.objects.select_for_update().filter(
+            pk__in=[reserva.unidade_brinquedo_id for reserva in reservas]
+        ).order_by("brinquedo_id", "pk")
+        estados = {UnidadeBrinquedo.Status.DISPONIVEL}
+        if pedido.status == Pedido.Status.EM_LOCACAO:
+            estados.add(UnidadeBrinquedo.Status.EM_LOCACAO)
+        if any(unidade.status not in estados for unidade in unidades):
+            raise serializers.ValidationError({"disponibilidade": "Unidade indisponivel."})
+        return reservas
+
+    @staticmethod
     @transaction.atomic
     def atualizar_datas(pedido, usuario_admin, data_evento, data_inicio, data_fim):
         pedido = Pedido.objects.select_for_update().get(pk=pedido.pk)
@@ -2168,18 +2203,11 @@ class GestaoAdminPedidoService:
                 {"data_evento_pretendida": "A data do evento nao pode estar no passado."}
             )
 
-        reservas = list(
-            ReservaUnidade.objects.select_for_update().filter(
-                pedido=pedido, status=ReservaUnidade.Status.ATIVA
-            )
-        )
+        reservas = GestaoAdminPedidoService._reservas_para_alterar_periodo(pedido)
         for reserva in reservas:
-            conflito = ReservaUnidade.objects.filter(
+            conflito = DisponibilidadeService.conflitos(data_inicio, data_fim).filter(
                 unidade_brinquedo_id=reserva.unidade_brinquedo_id,
-                status=ReservaUnidade.Status.ATIVA,
-                data_inicio__lt=data_fim,
-                data_fim__gt=data_inicio,
-            ).exclude(pedido=pedido).exists()
+            ).exclude(pk=reserva.pk).exists()
             if conflito:
                 raise serializers.ValidationError(
                     {"disponibilidade": "Uma unidade reservada possui conflito nas novas datas."}
@@ -2232,20 +2260,13 @@ class GestaoAdminPedidoService:
             raise serializers.ValidationError(
                 {"nova_data_fim": "A nova data final deve ampliar o periodo atual."}
             )
-        reservas = list(
-            ReservaUnidade.objects.select_for_update().filter(
-                pedido=pedido, status=ReservaUnidade.Status.ATIVA
-            )
-        )
+        reservas = GestaoAdminPedidoService._reservas_para_alterar_periodo(pedido)
         if not reservas:
             raise serializers.ValidationError({"reservas": "Pedido sem reservas ativas."})
         for reserva in reservas:
-            if ReservaUnidade.objects.filter(
+            if DisponibilidadeService.conflitos(reserva.data_inicio, nova_data_fim).filter(
                 unidade_brinquedo_id=reserva.unidade_brinquedo_id,
-                status=ReservaUnidade.Status.ATIVA,
-                data_inicio__lt=nova_data_fim,
-                data_fim__gt=pedido.data_fim_locacao,
-            ).exclude(pedido=pedido).exists():
+            ).exclude(pk=reserva.pk).exists():
                 raise serializers.ValidationError(
                     {"disponibilidade": "A renovacao conflita com outra reserva."}
                 )

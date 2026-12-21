@@ -143,6 +143,7 @@ export type AdminPedidosPaginatedResponse = {
 };
 
 export type AdminPedidoDetail = {
+  periodo_locacao: NonNullable<AdminPedidoManualPayload["periodo_locacao"]> | null;
   id: number;
   status: AdminPedidoStatus;
   usuario: AdminPedidoUsuarioResumo;
