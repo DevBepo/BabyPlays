@@ -403,6 +403,10 @@ class Contrato(models.Model):
 
 
 class AceiteContrato(models.Model):
+    canal = models.CharField(max_length=20, blank=True, default="")
+    operador = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT,
+    )
     pedido = models.OneToOneField(
         Pedido,
         related_name="aceite_contrato",
@@ -429,10 +433,12 @@ class AceiteContrato(models.Model):
     )
     nome_cliente_snapshot = models.CharField(
         max_length=200,
+        blank=True,
         verbose_name="Nome do cliente snapshot",
     )
     email_cliente_snapshot = models.EmailField(
         max_length=254,
+        blank=True,
         verbose_name="E-mail do cliente snapshot",
     )
     aceito_em = models.DateTimeField(verbose_name="Aceito em")
