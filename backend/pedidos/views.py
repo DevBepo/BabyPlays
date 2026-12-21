@@ -1,3 +1,4 @@
+from django.db import transaction
 from django.db.models import Count, Exists, OuterRef, Q
 from django.shortcuts import get_object_or_404
 from django.utils.dateparse import parse_date
@@ -464,8 +465,9 @@ class AdminContratoView(APIView):
     def patch(self, request):
         return self.salvar(request, partial=True)
 
+    @transaction.atomic
     def salvar(self, request, partial):
-        contrato = self.get_contrato()
+        contrato = Contrato.objects.select_for_update().filter(ativo=True).first()
         serializer = AdminContratoSerializer(
             contrato,
             data=request.data,

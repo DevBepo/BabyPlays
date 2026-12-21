@@ -4391,7 +4391,8 @@ class PedidoManualAdminAPITests(APITestCase):
         pedido = self.client.post("/api/admin/pedidos/", {}, format="json").data
         url = f"/api/admin/pedidos/{pedido['id']}/"
         dados = {"aceito": True, "contrato_id": contrato.pk, "contrato_versao": "v1"}
-        dados["contrato_atualizado_em"] = contrato.atualizado_em.isoformat()
+        vigente = self.client.get("/api/admin/contrato/").data
+        dados["contrato_atualizado_em"] = vigente["atualizado_em"]
         inicio = timezone.now()
         resposta = self.client.post(url + "aceite-whatsapp/", dados, format="json")
         self.assertEqual(resposta.status_code, 201, resposta)
@@ -4407,11 +4408,36 @@ class PedidoManualAdminAPITests(APITestCase):
         self.assertEqual(self.client.post(url + "aceite-whatsapp/", dados, format="json").status_code, 400)
         self.assertEqual(self.client.get(url).data["aceite_contrato"], aceite)
 
+    def test_whatsapp_permite_confirmacao_posterior_sem_alterar_aceite(self):
+        self.criar_locacao()
+        Contrato.objects.create(titulo="Contrato", versao="v1", texto="Texto", ativo=True)
+        vigente = self.client.get("/api/admin/contrato/").data
+        dados = {
+            "aceito": True, "contrato_id": vigente["id"], "contrato_versao": vigente["versao"],
+            "contrato_atualizado_em": vigente["atualizado_em"],
+        }
+        sem_csrf = APIClient(enforce_csrf_checks=True)
+        sem_csrf.force_login(self.admin)
+        acao = self.url + "aceite-whatsapp/"
+        self.assertEqual(sem_csrf.post(acao, dados, format="json").status_code, 403)
+        self.assertEqual(self.client.post(acao, dados, format="json").status_code, 201)
+        aceite = self.client.get(self.url).data["aceite_contrato"]
+        resposta = self.client.post(
+            self.url + "alterar-status/", {"status": Pedido.Status.CONFIRMADO}, format="json",
+        )
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        detalhe = self.client.get(self.url).data
+        self.assertEqual(detalhe["status"], Pedido.Status.CONFIRMADO)
+        self.assertEqual(detalhe["aceite_contrato"], aceite)
+
     def test_whatsapp_exige_admin_declaracao_e_versao_vigente(self):
         pedido = self.client.post("/api/admin/pedidos/", {}, format="json").data
         url = f"/api/admin/pedidos/{pedido['id']}/"
         acao = url + "aceite-whatsapp/"
-        dados = {"aceito": True, "contrato_id": 1, "contrato_versao": "v1"}
+        dados = {
+            "aceito": True, "contrato_id": 1, "contrato_versao": "v1",
+            "contrato_atualizado_em": timezone.now().isoformat(),
+        }
         self.assertEqual(self.client.post(acao, dados, format="json").status_code, 400)
         contrato = Contrato.objects.create(titulo="Contrato", versao="v1", texto="Texto", ativo=True)
         dados["contrato_id"] = contrato.pk

@@ -67,6 +67,18 @@ export function reservarUnidadesAdminPedido(
   );
 }
 
+export function registrarAceiteWhatsApp(
+  id: number,
+  contrato: import("@/types/contrato").ContratoLocacao,
+) {
+  return apiPost<void>(`/api/admin/pedidos/${id}/aceite-whatsapp/`, {
+    aceito: true,
+    contrato_id: contrato.id,
+    contrato_versao: contrato.versao,
+    contrato_atualizado_em: contrato.atualizado_em,
+  });
+}
+
 export function confirmarAdminPedido(
   id: number | string,
 ): Promise<AdminPedidoActionResponse> {
