@@ -46,7 +46,7 @@ export function BrinquedoEnvioFotosAviso({
 
       {erroFotos ? <p className="mt-1">{erroFotos}</p> : null}
 
-      {!resultadoIncerto && podeReenviar ? (
+      {!resultadoIncerto && (podeReenviar || avisoFotos) ? (
         <div className="mt-3">
           <Button
             type="button"
@@ -56,7 +56,7 @@ export function BrinquedoEnvioFotosAviso({
             disabled={enviandoFotos}
             onClick={onReenviar}
           >
-            Reenviar fotos
+            {avisoFotos ? "Tentar definir principal novamente" : "Reenviar fotos"}
           </Button>
         </div>
       ) : null}

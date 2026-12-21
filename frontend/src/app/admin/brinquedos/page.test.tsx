@@ -117,6 +117,41 @@ describe("Admin de brinquedos - cadastro rapido", () => {
     vi.unstubAllGlobals();
   });
 
+  it("retoma apenas a definicao da principal pelo ID persistido", async () => {
+    let tentativas = 0;
+    const fetchControlado = instalarFetchControlado((requisicao) => {
+      const { pathname } = new URL(requisicao.url);
+      if (requisicao.method === "GET") return { body: [] };
+      if (pathname === "/api/brinquedos/") {
+        return { status: 201, body: brinquedoCriadoResposta(10) };
+      }
+      if (pathname === "/api/brinquedos/10/imagens/") {
+        return { status: 201, body: uploadResposta([101, 102]) };
+      }
+      if (pathname === "/api/brinquedos/10/imagens/102/principal/") {
+        tentativas += 1;
+        if (tentativas === 1) return { status: 500, body: {} };
+        return { body: { id: 102, principal: true } };
+      }
+      return undefined;
+    });
+
+    const usuario = userEvent.setup();
+    const entrada = await abrirFormularioNovo(usuario);
+    await usuario.upload(entrada, [arquivo("A.jpg", 1), arquivo("B.jpg", 2)]);
+    const itens = within(screen.getByRole("list", { name: "Fotos selecionadas" })).getAllByRole("listitem");
+    await usuario.click(within(itens[1]).getByRole("button", { name: "Tornar principal" }));
+    await usuario.click(screen.getByRole("button", { name: "Criar brinquedo" }));
+
+    expect(await screen.findByText(/As fotos foram salvas/)).toBeInTheDocument();
+    expect(screen.queryByRole("list", { name: "Fotos selecionadas" })).toBeNull();
+    await usuario.click(screen.getByRole("button", { name: "Tentar definir principal novamente" }));
+    await waitFor(() => expect(screen.queryByLabelText("Adicionar fotos")).toBeNull());
+    expect(tentativas).toBe(2);
+    expect(requisicoesPorCaminho(fetchControlado.registros, "POST", "/api/brinquedos/")).toHaveLength(1);
+    expect(requisicoesPorCaminho(fetchControlado.registros, "POST", "/api/brinquedos/10/imagens/")).toHaveLength(1);
+  });
+
   it("compartilha selecao cumulativa, ordem, principal e URLs em StrictMode", async () => {
     configurarFetchInicial();
     const usuario = userEvent.setup();
@@ -278,6 +313,9 @@ describe("Admin de brinquedos - cadastro rapido", () => {
         }
         return pendente.then(() => ({ status: 201, body: uploadResposta([101]) }));
       }
+      if (requisicao.method === "PATCH" && url.pathname === "/api/brinquedos/10/") {
+        return { body: brinquedoCriadoResposta(10) };
+      }
       return undefined;
     });
 
@@ -290,8 +328,19 @@ describe("Admin de brinquedos - cadastro rapido", () => {
       await screen.findByText(/Arquivo invalido\. Envie uma imagem real\./),
     ).toBeInTheDocument();
     expect(screen.getByText(/Brinquedo #10 criado/)).toBeInTheDocument();
+    const nome = screen.getByLabelText("Nome *");
+    await usuario.clear(nome);
+    await usuario.type(nome, "Nome corrigido");
+    const salvar = screen.getByRole("button", { name: "Salvar alteracoes" });
+    await usuario.click(salvar);
+    await waitFor(() => expect(salvar).toBeEnabled());
+    const patches = requisicoesPorCaminho(fetchControlado.registros, "PATCH", "/api/brinquedos/10/");
+    expect(patches).toHaveLength(1);
+    expect(JSON.stringify(patches[0].body)).toContain("Nome corrigido");
+    expect(envios).toBe(1);
     await usuario.click(screen.getByRole("button", { name: "Reenviar fotos" }));
     expect(entrada).toBeDisabled();
+    expect(salvar).toBeDisabled();
     concluir();
 
     await waitFor(() => {

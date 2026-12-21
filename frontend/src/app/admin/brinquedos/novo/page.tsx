@@ -12,7 +12,7 @@ import { Checkbox } from "@/components/ui/Checkbox";
 import { Input } from "@/components/ui/Input";
 import { Select } from "@/components/ui/Select";
 import { Textarea } from "@/components/ui/TextArea";
-import { criarBrinquedo, listarCategorias } from "@/services/catalogo";
+import { atualizarBrinquedo, criarBrinquedo, listarCategorias } from "@/services/catalogo";
 import { getApiFieldError, isApiError } from "@/lib/api-error";
 import { confirmarDescarteFotos } from "@/lib/brinquedo-fotos";
 import { useEnvioFotosBrinquedo } from "@/hooks/useEnvioFotosBrinquedo";
@@ -31,6 +31,7 @@ const IDADE_UNIDADE_OPTIONS: Array<{ value: IdadeUnidade; label: string }> = [
 
 export default function NovoBrinquedo() {
   const router = useRouter();
+  const [cadastroAtualizado, setCadastroAtualizado] = useState(false);
   const [loading, setLoading] = useState(false);
   const [categoriasLoading, setCategoriasLoading] = useState(true);
   const [erro, setErro] = useState<string | null>(null);
@@ -116,7 +117,7 @@ export default function NovoBrinquedo() {
   }
 
   async function reenviarFotos() {
-    if (brinquedoCriadoId === null || envioFotos.enviandoFotos) {
+    if (brinquedoCriadoId === null || salvandoRef.current || envioFotos.enviandoFotos) {
       return;
     }
 
@@ -159,13 +160,13 @@ export default function NovoBrinquedo() {
     if (
       salvandoRef.current ||
       loading ||
-      brinquedoCriadoId !== null ||
       envioFotos.enviandoFotos
     ) {
       return;
     }
 
     salvandoRef.current = true;
+    setCadastroAtualizado(false);
     setLoading(true);
     setErro(null);
     setFieldErrors(undefined);
@@ -191,6 +192,16 @@ export default function NovoBrinquedo() {
     };
 
     try {
+      if (brinquedoCriadoId !== null) {
+        await atualizarBrinquedo(brinquedoCriadoId, payload);
+        if (envioFotos.pendenciaFotos) {
+          setCadastroAtualizado(true);
+        } else {
+          await concluirCadastro();
+        }
+        return;
+      }
+
       let novoBrinquedo;
       try {
         novoBrinquedo = await criarBrinquedo(payload);
@@ -243,6 +254,7 @@ export default function NovoBrinquedo() {
         </Button>
       </div>
 
+      {cadastroAtualizado ? <p role="status">Cadastro atualizado com sucesso.</p> : null}
       {erro ? (
         <div className="mb-6 rounded-lg border border-red-100 bg-red-50 p-4 text-red-600">
           {erro}
@@ -259,7 +271,7 @@ export default function NovoBrinquedo() {
             galeriaImagens={envioFotos.galeriaImagens}
             galeriaCarregando={envioFotos.galeriaCarregando}
             galeriaErro={envioFotos.galeriaErro}
-            enviandoFotos={envioFotos.enviandoFotos}
+            enviandoFotos={envioFotos.enviandoFotos || loading}
             podeReenviar={selecaoFotos.fotos.length > 0}
             onReenviar={() => void reenviarFotos()}
             onRecarregarGaleria={() =>
@@ -288,7 +300,7 @@ export default function NovoBrinquedo() {
                 onAdicionar={selecaoFotos.adicionarArquivos}
                 onRemover={selecaoFotos.removerFoto}
                 onDefinirPrincipal={selecaoFotos.definirPrincipal}
-                disabled={loading || envioFotos.enviandoFotos}
+                disabled={loading || envioFotos.enviandoFotos || envioFotos.principalPendente}
                 vazioTexto="Nenhuma foto selecionada."
               />
             </div>
@@ -485,11 +497,10 @@ export default function NovoBrinquedo() {
               disabled={
                 loading ||
                 categoriasLoading ||
-                brinquedoCriadoId !== null ||
                 envioFotos.enviandoFotos
               }
             >
-              Guardar brinquedo
+              {brinquedoCriadoId !== null ? "Salvar alteracoes" : "Guardar brinquedo"}
             </Button>
           </div>
         </form>
