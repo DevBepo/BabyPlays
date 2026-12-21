@@ -24,17 +24,36 @@ type SidebarCartProps = {
 type CheckoutError = {
   message: string;
   canRetry?: boolean;
+  kind?: "rejected" | "uncertain";
 };
+
+type PedidoCriado = {
+  id: number;
+  whatsappUrl: string;
+  cartId: number | null;
+};
+
+const CART_REFRESH_ERROR_MESSAGE =
+  "Seu pedido foi criado, mas não foi possível atualizar o carrinho agora. Tente atualizar o carrinho sem enviar o pedido novamente.";
 
 const SHIPPING_ERROR_MESSAGE =
   "Não conseguimos calcular a taxa de entrega e retirada para esse endereço. Verifique o CEP, bairro e cidade informados ou fale com a BabyPlays pelo WhatsApp para confirmar a disponibilidade.";
 
+const CHECKOUT_REJECTED_FALLBACK_MESSAGE =
+  "Não foi possível finalizar sua solicitação agora. Verifique os dados informados e tente novamente ou fale com a BabyPlays pelo WhatsApp.";
+
+const CHECKOUT_UNCERTAIN_MESSAGE =
+  "Não foi possível confirmar se o seu pedido foi criado. Antes de tentar novamente, confira seus pedidos em Minha conta. A solicitação não foi repetida automaticamente.";
+
 function getCheckoutApiError(error: unknown): CheckoutError {
-  const fallback =
-    "Não foi possível finalizar sua solicitação agora. Tente novamente ou fale com a BabyPlays pelo WhatsApp.";
+  const uncertainResult: CheckoutError = {
+    message: CHECKOUT_UNCERTAIN_MESSAGE,
+    kind: "uncertain",
+    canRetry: false,
+  };
 
   if (typeof error !== "object" || error === null) {
-    return { message: fallback, canRetry: true };
+    return uncertainResult;
   }
 
   const apiError = error as {
@@ -55,6 +74,7 @@ function getCheckoutApiError(error: unknown): CheckoutError {
           ? shippingMessage
           : SHIPPING_ERROR_MESSAGE,
       canRetry: true,
+      kind: "rejected",
     };
   }
 
@@ -62,11 +82,15 @@ function getCheckoutApiError(error: unknown): CheckoutError {
   const message = typeof apiError.message === "string" ? apiError.message.trim() : "";
   const looksLikeHtml = /<\/?[a-z][\s\S]*>/i.test(message);
 
-  if (status >= 400 && status < 500 && message && !looksLikeHtml) {
-    return { message };
+  if (Number.isFinite(status) && status >= 400 && status < 500) {
+    return {
+      message: message && !looksLikeHtml ? message : CHECKOUT_REJECTED_FALLBACK_MESSAGE,
+      canRetry: true,
+      kind: "rejected",
+    };
   }
 
-  return { message: fallback, canRetry: true };
+  return uncertainResult;
 }
 
 export function SidebarCart({ variant = "catalog" }: SidebarCartProps) {
@@ -91,8 +115,15 @@ export function SidebarCart({ variant = "catalog" }: SidebarCartProps) {
   const [loadingPedido, setLoadingPedido] = useState(false);
   const [itemAtualizando, setItemAtualizando] = useState<number | null>(null);
   const [checkoutError, setCheckoutError] = useState<CheckoutError | null>(null);
-  const [whatsappManualUrl, setWhatsappManualUrl] = useState<string | null>(null);
+  const [pedidoCriado, setPedidoCriado] = useState<PedidoCriado | null>(null);
+  const [cartRefreshError, setCartRefreshError] = useState<string | null>(null);
+  const [cartRefreshLoading, setCartRefreshLoading] = useState(false);
+  const [whatsappOpenError, setWhatsappOpenError] = useState(false);
   const finalizacaoEmAndamento = useRef(false);
+  const atualizacaoCarrinhoEmAndamento = useRef(false);
+  const autoOpenPedidoId = useRef<number | null>(null);
+  const chaveConta = user ? `${user.id}:${user.email}` : "anon";
+  const chaveContaRef = useRef(chaveConta);
 
   // Carregar os dados do usuário logado E o contrato vigente
   useEffect(() => {
@@ -193,11 +224,86 @@ export function SidebarCart({ variant = "catalog" }: SidebarCartProps) {
     }
   };
 
+  const atualizarCarrinhoAposCriacao = async () => {
+    if (atualizacaoCarrinhoEmAndamento.current) return;
+
+    const chaveContaNaAtualizacao = chaveContaRef.current;
+    atualizacaoCarrinhoEmAndamento.current = true;
+    setCartRefreshLoading(true);
+    setCartRefreshError(null);
+    try {
+      await refreshCart();
+    } catch {
+      if (chaveContaRef.current === chaveContaNaAtualizacao) {
+        setCartRefreshError(CART_REFRESH_ERROR_MESSAGE);
+      }
+    } finally {
+      if (chaveContaRef.current === chaveContaNaAtualizacao) {
+        atualizacaoCarrinhoEmAndamento.current = false;
+        setCartRefreshLoading(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!pedidoCriado) return;
+    if (autoOpenPedidoId.current === pedidoCriado.id) return;
+
+    autoOpenPedidoId.current = pedidoCriado.id;
+    try {
+      window.location.assign(pedidoCriado.whatsappUrl);
+    } catch {
+      queueMicrotask(() => setWhatsappOpenError(true));
+    }
+  }, [pedidoCriado]);
+
+  useEffect(() => {
+    if (chaveContaRef.current === chaveConta) return;
+
+    chaveContaRef.current = chaveConta;
+    setPedidoCriado(null);
+    setCheckoutError(null);
+    setCartRefreshError(null);
+    setWhatsappOpenError(false);
+    setLoadingPedido(false);
+    setCartRefreshLoading(false);
+    setCep("");
+    setNumero("");
+    setComplemento("");
+    setContratoAceito(false);
+    finalizacaoEmAndamento.current = false;
+    atualizacaoCarrinhoEmAndamento.current = false;
+    autoOpenPedidoId.current = null;
+  }, [chaveConta]);
+
+  useEffect(() => {
+    if (!pedidoCriado) return;
+
+    const itensAtuais = carrinho?.itens ?? [];
+    if (itensAtuais.length === 0) return;
+
+    const cartIdAtual = carrinho?.id ?? null;
+    if (cartIdAtual !== null && cartIdAtual !== pedidoCriado.cartId) {
+      queueMicrotask(() => {
+        setPedidoCriado(null);
+        setCheckoutError(null);
+        setCartRefreshError(null);
+        setWhatsappOpenError(false);
+        autoOpenPedidoId.current = null;
+      });
+    }
+  }, [carrinho, pedidoCriado]);
+
   const handleFinalizarReserva = async () => {
-    if (finalizacaoEmAndamento.current) return;
+    if (
+      finalizacaoEmAndamento.current ||
+      pedidoCriado ||
+      checkoutError?.kind === "uncertain"
+    ) {
+      return;
+    }
 
     setCheckoutError(null);
-    setWhatsappManualUrl(null);
 
     if (!isAuthenticated) {
       router.push("/login?redirect=/");
@@ -228,6 +334,8 @@ export function SidebarCart({ variant = "catalog" }: SidebarCartProps) {
 
     finalizacaoEmAndamento.current = true;
     setLoadingPedido(true);
+    const cartIdAtual = carrinho?.id ?? null;
+    const chaveContaNaRequisicao = chaveContaRef.current;
     try {
       const pedido = await converterCarrinhoEmPedido({
         nome,
@@ -243,28 +351,32 @@ export function SidebarCart({ variant = "catalog" }: SidebarCartProps) {
         contrato_versao: contratoVigente.versao,
       });
 
-      await refreshCart();
-      setCep(""); setNumero(""); setComplemento(""); setContratoAceito(false);
-      const whatsappUrl = getWhatsAppUrl(pedido.whatsapp_resumo);
-      setWhatsappManualUrl(whatsappUrl);
-
-      try {
-        window.location.assign(whatsappUrl);
-      } catch {
-        setCheckoutError({
-          message: "Seu pedido foi criado, mas o WhatsApp não abriu automaticamente. Use o link abaixo para continuar.",
-        });
+      if (chaveContaRef.current !== chaveContaNaRequisicao) {
+        return;
       }
+
+      const whatsappUrl = getWhatsAppUrl(pedido.whatsapp_resumo);
+      setPedidoCriado({ id: pedido.id, whatsappUrl, cartId: cartIdAtual });
+      setCartRefreshError(null);
+      setWhatsappOpenError(false);
+      setCheckoutError(null);
+      setCep(""); setNumero(""); setComplemento(""); setContratoAceito(false);
+      void atualizarCarrinhoAposCriacao();
     } catch (err: unknown) {
+      if (chaveContaRef.current !== chaveContaNaRequisicao) {
+        return;
+      }
       console.error("Erro ao converter pedido:", err);
       setCheckoutError(getCheckoutApiError(err));
     } finally {
-      finalizacaoEmAndamento.current = false;
-      setLoadingPedido(false);
+      if (chaveContaRef.current === chaveContaNaRequisicao) {
+        finalizacaoEmAndamento.current = false;
+        setLoadingPedido(false);
+      }
     }
   };
 
-  if (cartLoading) {
+  if (cartLoading && !pedidoCriado) {
     return (
       <aside
         ref={panelRef}
@@ -416,6 +528,49 @@ export function SidebarCart({ variant = "catalog" }: SidebarCartProps) {
         </div>
 
         <div className="flex flex-col gap-4 mt-2">
+          {pedidoCriado && (
+            <div
+              role="status"
+              className="rounded-xl border border-teal-200 bg-teal-50 p-4 text-sm text-teal-950"
+            >
+              <p className="font-bold leading-5">Pedido #{pedidoCriado.id} criado.</p>
+              <p className="mt-1 leading-5">
+                Seu pedido foi criado. Continue pelo WhatsApp para enviar o resumo da solicitação.
+              </p>
+              {whatsappOpenError && (
+                <p className="mt-2 leading-5">
+                  Não foi possível abrir o WhatsApp automaticamente. Use o botão abaixo para continuar.
+                </p>
+              )}
+              <div className="mt-3 flex flex-wrap gap-2">
+                <a
+                  href={pedidoCriado.whatsappUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex min-h-10 items-center rounded-lg bg-teal-600 px-3 font-bold text-white transition-colors hover:bg-teal-700"
+                >
+                  Abrir WhatsApp
+                </a>
+              </div>
+              {cartRefreshError && (
+                <div
+                  role="alert"
+                  className="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-amber-950"
+                >
+                  <p className="leading-5">{cartRefreshError}</p>
+                  <button
+                    type="button"
+                    onClick={() => void atualizarCarrinhoAposCriacao()}
+                    disabled={cartRefreshLoading}
+                    className="mt-2 min-h-10 rounded-lg border border-amber-300 bg-white px-3 font-bold text-amber-950 transition-colors hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {cartRefreshLoading ? "Atualizando carrinho..." : "Atualizar carrinho"}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           {checkoutError && (
             <div
               role="alert"
@@ -423,24 +578,44 @@ export function SidebarCart({ variant = "catalog" }: SidebarCartProps) {
             >
               <p className="leading-5">{checkoutError.message}</p>
               <div className="mt-3 flex flex-wrap gap-2">
-                {checkoutError.canRetry && (
-                  <button
-                    type="button"
-                    onClick={handleFinalizarReserva}
-                    disabled={loadingPedido}
-                    className="min-h-10 rounded-lg border border-amber-300 bg-white px-3 font-bold text-amber-950 transition-colors hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    Tentar novamente
-                  </button>
+                {checkoutError.kind === "uncertain" ? (
+                  <>
+                    <a
+                      href="/minha-conta"
+                      className="inline-flex min-h-10 items-center rounded-lg border border-amber-300 bg-white px-3 font-bold text-amber-950 transition-colors hover:bg-amber-100"
+                    >
+                      Conferir meus pedidos
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => setCheckoutError(null)}
+                      className="min-h-10 rounded-lg border border-amber-300 bg-white px-3 font-bold text-amber-950 transition-colors hover:bg-amber-100"
+                    >
+                      Já conferi meus pedidos, tentar novamente
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    {checkoutError.canRetry && (
+                      <button
+                        type="button"
+                        onClick={handleFinalizarReserva}
+                        disabled={loadingPedido}
+                        className="min-h-10 rounded-lg border border-amber-300 bg-white px-3 font-bold text-amber-950 transition-colors hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        Tentar novamente
+                      </button>
+                    )}
+                    <a
+                      href={getWhatsAppUrl()}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex min-h-10 items-center rounded-lg bg-teal-600 px-3 font-bold text-white transition-colors hover:bg-teal-700"
+                    >
+                      Falar com a BabyPlays
+                    </a>
+                  </>
                 )}
-                <a
-                  href={whatsappManualUrl || getWhatsAppUrl()}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex min-h-10 items-center rounded-lg bg-teal-600 px-3 font-bold text-white transition-colors hover:bg-teal-700"
-                >
-                  {whatsappManualUrl ? "Abrir WhatsApp" : "Falar com a BabyPlays"}
-                </a>
               </div>
             </div>
           )}
@@ -468,7 +643,12 @@ export function SidebarCart({ variant = "catalog" }: SidebarCartProps) {
 
           <button 
             onClick={handleFinalizarReserva}
-            disabled={itens.length === 0 || loadingPedido}
+            disabled={
+              itens.length === 0 ||
+              loadingPedido ||
+              Boolean(pedidoCriado) ||
+              checkoutError?.kind === "uncertain"
+            }
             className="flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#AB2E97] font-bold text-white shadow-sm shadow-[#AB2E97]/20 transition-colors hover:bg-[#872476] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#F07F40] disabled:cursor-not-allowed disabled:opacity-50"
           >
             {loadingPedido ? (
