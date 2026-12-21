@@ -1,5 +1,5 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { expect, test, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, expect, test, vi } from "vitest";
 import { apiPatch } from "@/lib/api";
 import { PedidoManualForm } from "./index";
 
@@ -11,7 +11,12 @@ vi.mock("@/services/catalogo", () => ({
   listarUnidadesBrinquedo: async () => [{ id: 9, codigo: "A" }],
 }));
 
-test("corrigir telefone mantém os 30 dias e a unidade no PATCH manual", async () => {
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+});
+
+async function abrirPedido() {
   render(<PedidoManualForm pedido={{
     id: 7,
     cliente_snapshot: { nome: "Ana", telefone: "1111" },
@@ -25,6 +30,10 @@ test("corrigir telefone mantém os 30 dias e a unidade no PATCH manual", async (
     }],
   }} />);
   await screen.findByText("Escorregador");
+}
+
+test("corrigir telefone mantém os 30 dias e a unidade no PATCH manual", async () => {
+  await abrirPedido();
   fireEvent.change(screen.getByLabelText(/Telefone/), { target: { value: "2222" } });
   fireEvent.click(screen.getByRole("button", { name: /Salvar alterações/ }));
   await waitFor(() => expect(apiPatch).toHaveBeenCalledWith("/api/admin/pedidos/7/", {
@@ -34,4 +43,26 @@ test("corrigir telefone mantém os 30 dias e a unidade no PATCH manual", async (
     itens: [{ tipo_item: "brinquedo", item_id: 5, quantidade: 1, unidade_ids: [9] }],
   }));
   expect(screen.getByLabelText(/Duração/).value).toBe("30_dias");
+});
+
+test("envia intencao de remocao apenas ao limpar os campos e remover a linha", async () => {
+  await abrirPedido();
+  fireEvent.change(screen.getByLabelText(/Data inicial/), { target: { value: "" } });
+  fireEvent.change(screen.getByLabelText(/Dura/), { target: { value: "" } });
+  fireEvent.click(screen.getByRole("button", { name: "Remover" }));
+  fireEvent.click(screen.getByRole("button", { name: /Salvar/ }));
+  await waitFor(() => expect(apiPatch).toHaveBeenCalledWith("/api/admin/pedidos/7/",
+    expect.objectContaining({
+      data_inicio: null, remover_inicio: true, periodo_locacao: null,
+      remover_periodo: true, itens: [], confirmar_remocao_itens: true,
+    }),
+  ));
+});
+
+test("linha sem produto exige selecionar ou remover antes de salvar", async () => {
+  await abrirPedido();
+  fireEvent.change(screen.getByDisplayValue("Escorregador"), { target: { value: "" } });
+  fireEvent.click(screen.getByRole("button", { name: /Salvar/ }));
+  expect(screen.getByRole("alert").textContent).toMatch(/Selecione/);
+  expect(apiPatch).not.toHaveBeenCalled();
 });

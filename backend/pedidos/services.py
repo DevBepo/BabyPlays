@@ -969,7 +969,10 @@ class PedidoService:
                 ["", "Observacoes:", pedido.observacoes_cliente]
             )
         linhas.extend(["", f"Subtotal: R$ {pedido.subtotal_itens_snapshot:.2f}"])
-        if pedido.taxa_entrega_status_snapshot == Pedido.StatusTaxaEntrega.CALCULADA:
+        if (
+            pedido.taxa_entrega_status_snapshot == Pedido.StatusTaxaEntrega.CALCULADA
+            and pedido.taxa_entrega_retirada_snapshot is not None
+        ):
             taxa_formatada = f"{pedido.taxa_entrega_retirada_snapshot:.2f}".replace(
                 ".", ","
             )
@@ -2019,45 +2022,70 @@ class GestaoAdminPedidoService:
         return None, objeto, snapshot
 
     @staticmethod
-    def _mesmas_condicoes(pedido, dados):
-        itens = list(pedido.itens.all())
-        periodo = dados.get("periodo_locacao")
-        if periodo and periodo != PedidoService.periodo_registrado(itens):
+    def _atualizar_frete_manual(pedido, dados):
+        endereco = pedido.endereco_entrega_snapshot or {}
+        anterior = {k: endereco.get(k) or "" for k in ("cep", "numero", "complemento")}
+        anterior["cep"] = "".join(c for c in anterior["cep"] if c.isdigit())
+        dados = {k: dados.get(k, valor) for k, valor in anterior.items()}
+        if dados == anterior:
             return False
-        if dados.get("data_inicio", pedido.data_inicio_locacao) != pedido.data_inicio_locacao:
-            return False
-        endereco = pedido.endereco_entrega_snapshot
-        for campo in ("cep", "numero", "complemento"):
-            anterior = endereco.get(campo) or ""
-            if campo == "cep":
-                anterior = "".join(c for c in anterior if c.isdigit())
-            if campo in dados and dados[campo] != anterior:
-                return False
-        if "itens" not in dados:
-            return True
-        registrados = sorted(
-            (
-                item.tipo_item,
-                item.brinquedo_id
-                or item.kit_festa_id
-                or item.snapshot.get(item.tipo_item, {}).get("id", 0),
-                item.quantidade,
-                sorted(item.snapshot.get("unidade_ids_selecionadas", [])),
-            )
-            for item in itens
-        )
-        enviados = sorted(
-            (item["tipo_item"], item["item_id"], item["quantidade"], sorted(item["unidade_ids"]))
-            for item in dados["itens"]
-        )
-        return registrados == enviados
+        pedido.endereco_entrega_snapshot = {k: v for k, v in dados.items() if v}
+        pedido.taxa_entrega_status_snapshot = Pedido.StatusTaxaEntrega.A_CONFIRMAR
+        pedido.distancia_ida_km_snapshot = None
+        pedido.distancia_total_km_snapshot = None
+        pedido.valor_por_km_snapshot = None
+        pedido.taxa_entrega_retirada_snapshot = None
+        if dados["cep"] and dados["numero"]:
+            calculo = PedidoService._calcular_taxa_entrega(dados)
+            pedido.endereco_entrega_snapshot = calculo["endereco_interpretado"]
+            pedido.distancia_ida_km_snapshot = calculo["distancia_ida_km"]
+            pedido.distancia_total_km_snapshot = calculo["distancia_total_km"]
+            pedido.valor_por_km_snapshot = calculo["valor_por_km"]
+            pedido.taxa_entrega_retirada_snapshot = calculo.get("taxa")
+            pedido.taxa_entrega_status_snapshot = calculo["status"]
+        return True
+
+    @staticmethod
+    def _validar_disponibilidade_manual(pedido):
+        demandas = ReservaPedidoService._montar_demandas(pedido)
+        for brinquedo_id in sorted(demandas):
+            grupos = {}
+            for origem in demandas[brinquedo_id]["origens"]:
+                kit_id = origem["item_pedido"].kit_festa_id
+                grupos.setdefault(kit_id, []).append(origem)
+            for kit_id, origens in grupos.items():
+                livres = ReservaPedidoService._unidades_candidatas_livres(
+                    brinquedo_id, pedido.data_inicio_locacao, pedido.data_fim_locacao, kit_id
+                )
+                selecionadas = [uid for origem in origens for uid in origem["unidade_ids"]]
+                if (
+                    len(livres) < sum(origem["quantidade"] for origem in origens)
+                    or len(set(selecionadas)) != len(selecionadas)
+                    or not set(selecionadas).issubset({unidade.id for unidade in livres})
+                ):
+                    raise serializers.ValidationError(
+                        {"itens": "Unidades indisponiveis para o periodo selecionado."}
+                    )
+
+    @staticmethod
+    def _linha_manual(item):
+        return {
+            "tipo_item": item.tipo_item,
+            "item_id": item.brinquedo_id or item.kit_festa_id
+            or item.snapshot.get(item.tipo_item, {}).get("id"),
+            "quantidade": item.quantidade,
+            "unidade_ids": sorted(item.snapshot.get("unidade_ids_selecionadas", [])),
+        }
 
     @staticmethod
     @transaction.atomic
     def salvar_pedido_manual(pedido, dados, usuario_admin):
         criando = pedido is None
         if criando:
-            pedido = Pedido(status=Pedido.Status.AGUARDANDO_ANALISE)
+            pedido = Pedido(
+                status=Pedido.Status.AGUARDANDO_ANALISE,
+                taxa_entrega_status_snapshot=Pedido.StatusTaxaEntrega.A_CONFIRMAR,
+            )
         else:
             pedido = Pedido.objects.select_for_update().get(pk=pedido.pk)
         if pedido.status != Pedido.Status.AGUARDANDO_ANALISE:
@@ -2069,52 +2097,70 @@ class GestaoAdminPedidoService:
         pedido.telefone_cliente_snapshot = dados.get("telefone", pedido.telefone_cliente_snapshot)
         pedido.email_cliente_snapshot = dados.get("email", pedido.email_cliente_snapshot)
         pedido.observacoes_cliente = dados.get("observacoes", pedido.observacoes_cliente)
-        if not criando and GestaoAdminPedidoService._mesmas_condicoes(pedido, dados):
-            pedido.save(update_fields=[
-                "nome_cliente_snapshot", "telefone_cliente_snapshot",
-                "email_cliente_snapshot", "observacoes_cliente", "atualizado_em",
-            ])
-            GestaoAdminPedidoService._registrar(
-                pedido, usuario_admin, HistoricoPedido.Acao.STATUS_ALTERADO,
-                {"origem": "pedido_manual", "operacao": "editado"},
-            )
-            return pedido
+        mudou_frete = GestaoAdminPedidoService._atualizar_frete_manual(pedido, dados)
+        anteriores = [] if criando else list(pedido.itens.all())
+        registrado = PedidoService.periodo_registrado(anteriores)
+        periodo = dados.get("periodo_locacao") or registrado
+        inicio = dados.get("data_inicio", pedido.data_inicio_locacao)
+        fim_anterior = pedido.data_fim_locacao
+        mudou_inicio = inicio != pedido.data_inicio_locacao
+        if mudou_inicio and not inicio and not dados.get("remover_inicio"):
+            raise serializers.ValidationError({"data_inicio": "Confirme a retirada do inicio."})
+        if dados.get("remover_inicio") and ("data_inicio" not in dados or inicio):
+            raise serializers.ValidationError({"data_inicio": "Remocao de inicio ambigua."})
+        mudou_prazo = periodo != registrado
+        if mudou_inicio:
+            pedido.data_evento_pretendida = pedido.data_inicio_locacao = inicio
+        remover_periodo = dados.get("remover_periodo")
+        if remover_periodo and (
+            not registrado or "periodo_locacao" not in dados or dados["periodo_locacao"] is not None
+        ):
+            raise serializers.ValidationError({"periodo_locacao": "Remocao de prazo ambigua."})
+        if mudou_inicio or mudou_prazo or remover_periodo:
+            pedido.data_fim_locacao = None
+            if inicio and periodo and not remover_periodo:
+                pedido.data_fim_locacao = inicio + timedelta(
+                    days=CarrinhoService.PERIODOS_LOCACAO[periodo]["dias"]
+                )
 
-        periodo = dados.get("periodo_locacao")
-        inicio = dados.get("data_inicio")
-        fim = None
-        if inicio and periodo:
-            fim = inicio + timedelta(days=CarrinhoService.PERIODOS_LOCACAO[periodo]["dias"])
+        linhas = [GestaoAdminPedidoService._linha_manual(item) for item in anteriores]
+        enviados = dados.get("itens", linhas.copy())
+        if len(enviados) < len(anteriores) and not dados.get("confirmar_remocao_itens"):
+            raise serializers.ValidationError({"itens": "Confirme a remocao dos itens."})
+        pendentes = []
+        remover = list(anteriores)
+        for linha in enviados:
+            normalizada = {**linha, "unidade_ids": sorted(linha["unidade_ids"])}
+            if not mudou_prazo and normalizada in linhas:
+                indice = linhas.index(normalizada)
+                linhas.pop(indice)
+                remover.pop(indice)
+            else:
+                pendentes.append(linha)
 
-        pedido.data_evento_pretendida = inicio
-        pedido.data_inicio_locacao = inicio
-        pedido.data_fim_locacao = fim
-        pedido.endereco_entrega_snapshot = {
-            chave: valor
-            for chave, valor in {
-                "cep": dados.get("cep", ""),
-                "numero": dados.get("numero", ""),
-                "complemento": dados.get("complemento", ""),
-            }.items()
-            if valor
-        }
-        pedido.taxa_entrega_status_snapshot = Pedido.StatusTaxaEntrega.A_CONFIRMAR
-        pedido.distancia_ida_km_snapshot = None
-        pedido.distancia_total_km_snapshot = None
-        pedido.valor_por_km_snapshot = None
-        pedido.taxa_entrega_retirada_snapshot = None
-        pedido.subtotal_itens_snapshot = Decimal("0.00")
-        pedido.total_estimado_snapshot = Decimal("0.00")
-        pedido.save()
+        if remover_periodo:
+            if pendentes:
+                raise serializers.ValidationError({"itens": "Informe o prazo dos novos itens."})
+            for item in anteriores:
+                item.snapshot.pop("periodo_locacao", None)
+                item.save(update_fields=["snapshot"])
+        if not criando and not periodo and (
+            pendentes or (mudou_inicio and inicio and (anteriores or fim_anterior))
+        ):
+            raise serializers.ValidationError({"periodo_locacao": "Informe um prazo unico."})
 
-        pedido.itens.all().delete()
-        subtotal = Decimal("0.00")
-        for item_dados in dados.get("itens", []):
+        if criando:
+            pedido.subtotal_itens_snapshot = pedido.total_estimado_snapshot = Decimal("0.00")
+            pedido.save()
+        if remover:
+            pedido.itens.filter(pk__in=[item.pk for item in remover]).delete()
+        subtotal = pedido.subtotal_itens_snapshot - sum(item.subtotal_snapshot for item in remover)
+        for item_dados in pendentes:
             item_com_periodo = {
                 **item_dados,
                 "periodo_locacao": periodo,
                 "data_inicio": inicio,
-                "data_fim": fim,
+                "data_fim": pedido.data_fim_locacao,
             }
             brinquedo, kit, snapshot = GestaoAdminPedidoService._snapshot_item_manual(
                 item_com_periodo
@@ -2131,26 +2177,13 @@ class GestaoAdminPedidoService:
                 snapshot=snapshot["snapshot"],
             )
             subtotal += snapshot["subtotal"]
-        taxa = None
-        if dados.get("cep") and dados.get("numero"):
-            calculo = PedidoService._calcular_taxa_entrega(
-                {
-                    "cep": dados["cep"],
-                    "numero": dados["numero"],
-                    "complemento": dados.get("complemento", ""),
-                }
+        if not criando and enviados and (mudou_inicio or mudou_prazo or remover or pendentes):
+            GestaoAdminPedidoService._validar_disponibilidade_manual(pedido)
+        if mudou_frete or remover or pendentes:
+            pedido.subtotal_itens_snapshot = subtotal
+            pedido.total_estimado_snapshot = quantizar_decimal(
+                subtotal + (pedido.taxa_entrega_retirada_snapshot or 0)
             )
-            taxa = calculo.get("taxa")
-            pedido.endereco_entrega_snapshot = calculo["endereco_interpretado"]
-            pedido.distancia_ida_km_snapshot = calculo["distancia_ida_km"]
-            pedido.distancia_total_km_snapshot = calculo["distancia_total_km"]
-            pedido.valor_por_km_snapshot = calculo["valor_por_km"]
-            pedido.taxa_entrega_retirada_snapshot = taxa
-            pedido.taxa_entrega_status_snapshot = calculo["status"]
-        pedido.subtotal_itens_snapshot = subtotal
-        pedido.total_estimado_snapshot = quantizar_decimal(
-            subtotal + (taxa or Decimal("0.00"))
-        )
         pedido.save()
         GestaoAdminPedidoService._registrar(
             pedido,

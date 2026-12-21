@@ -710,6 +710,9 @@ class ItemPedidoManualAdminSerializer(serializers.Serializer):
 
 
 class PedidoManualAdminSerializer(serializers.Serializer):
+    confirmar_remocao_itens = serializers.BooleanField(required=False)
+    remover_inicio = serializers.BooleanField(required=False)
+    remover_periodo = serializers.BooleanField(required=False)
     nome = serializers.CharField(max_length=200, required=False, allow_blank=True)
     telefone = serializers.CharField(max_length=30, required=False, allow_blank=True)
     email = serializers.EmailField(max_length=254, required=False, allow_blank=True)

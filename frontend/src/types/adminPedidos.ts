@@ -197,6 +197,9 @@ export type AdminPedidoActionResponse = {
 
 export type AdminPedidoManualPayload = {
   modo?: "manual";
+  remover_inicio?: boolean;
+  remover_periodo?: boolean;
+  confirmar_remocao_itens?: boolean;
   nome?: string;
   telefone?: string;
   email?: string;

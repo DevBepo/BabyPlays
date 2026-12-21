@@ -4532,6 +4532,147 @@ class PedidoManualAdminAPITests(APITestCase):
         self.brinquedo.save()
         return self.client.get(self.url).json()
 
+    def test_inicio_desloca_fim_sem_recotar(self):
+        antes = self.criar_locacao()
+        resposta = self.client.patch(self.url, {
+            "modo": "manual", "data_inicio": "2030-02-01",
+        }, format="json")
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        depois = self.client.get(self.url).json()
+        self.assertEqual(depois["data_fim_locacao"], "2030-03-03")
+        for campo in ("itens", "valores", "endereco_entrega"):
+            self.assertEqual(depois[campo], antes[campo])
+
+    @patch("entregas.providers.CepProvider.buscar", return_value={
+        "cep": "01001000", "logradouro": "Rua A", "bairro": "Centro",
+        "cidade": "Cidade", "uf": "SP",
+    })
+    def test_endereco_parcial_recota_so_frete_e_aceita_taxa_nula(self, buscar):
+        antes = self.criar_locacao()
+        resposta = self.client.patch(self.url, {
+            "modo": "manual", "numero": "8", "frete": "999.00",
+        }, format="json")
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        depois = self.client.get(self.url).json()
+        self.assertEqual(depois["itens"], antes["itens"])
+        self.assertEqual(depois["endereco_entrega"]["cep"], "01001000")
+        self.assertEqual(depois["endereco_entrega"]["numero"], "8")
+        self.assertIsNone(depois["valores"]["taxa_entrega_retirada_snapshot"])
+        self.assertEqual(depois["valores"]["total_estimado_snapshot"], "180.00")
+
+        RegraFreteBairro.objects.create(
+            uf="SP", cidade="Cidade", bairro="Centro", valor_taxa=Decimal("31.50"),
+        )
+        resposta = self.client.patch(self.url, {
+            "modo": "manual", "complemento": "Casa", "frete": "999.00",
+        }, format="json")
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        depois = self.client.get(self.url).json()
+        self.assertEqual(depois["itens"], antes["itens"])
+        self.assertEqual(depois["valores"]["total_estimado_snapshot"], "211.50")
+
+    def test_prazo_recota_itens_omitidos_pelo_catalogo(self):
+        antes = self.criar_locacao()
+        resposta = self.client.patch(self.url, {
+            "modo": "manual", "periodo_locacao": "3_dias", "total": "1.00",
+        }, format="json")
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        depois = self.client.get(self.url).json()
+        self.assertEqual(depois["data_fim_locacao"], "2030-01-04")
+        self.assertEqual(depois["valores"]["total_estimado_snapshot"], "80.00")
+        self.assertEqual(depois["itens"][0]["resumo_composicao"],
+                         antes["itens"][0]["resumo_composicao"])
+
+    def test_indisponibilidade_desfaz_edicao_inteira(self):
+        antes = self.criar_locacao()
+        for alteracao in [
+            {"itens": [{"tipo_item": "brinquedo", "item_id": self.brinquedo.id,
+                        "quantidade": 2}]},
+            {"data_inicio": "2030-02-01"},
+        ]:
+            if "data_inicio" in alteracao:
+                UnidadeBrinquedo.objects.update(status=UnidadeBrinquedo.Status.MANUTENCAO)
+                antes = self.client.get(self.url).json()
+            resposta = self.client.patch(self.url, {
+                "modo": "manual", "telefone": "9999", **alteracao,
+            }, format="json")
+            self.assertEqual(resposta.status_code, 400)
+            self.assertEqual(self.client.get(self.url).json(), antes)
+
+    def test_remocao_exige_intencao_e_preserva_cadastro_na_falha(self):
+        antes = self.criar_locacao()
+        for alteracao in ({"itens": []}, {"data_inicio": None}):
+            resposta = self.client.patch(self.url, {
+                "modo": "manual", "telefone": "9999", **alteracao,
+            }, format="json")
+            self.assertEqual(resposta.status_code, 400)
+            self.assertEqual(self.client.get(self.url).json(), antes)
+        resposta = self.client.patch(self.url, {
+            "modo": "manual", "itens": [], "confirmar_remocao_itens": True,
+        }, format="json")
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        depois = self.client.get(self.url).json()
+        self.assertEqual(depois["itens"], [])
+        self.assertEqual(depois["valores"]["total_estimado_snapshot"], "20.00")
+
+    def test_remover_prazo_explicito_preserva_preco_e_exige_prazo_para_mudar_inicio(self):
+        antes = self.criar_locacao()
+        resposta = self.client.patch(self.url, {
+            "modo": "manual", "periodo_locacao": None, "remover_periodo": True,
+        }, format="json")
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        depois = self.client.get(self.url).json()
+        self.assertIsNone(depois["periodo_locacao"])
+        self.assertIsNone(depois["data_fim_locacao"])
+        self.assertEqual(depois["valores"], antes["valores"])
+        self.assertEqual(depois["itens"], antes["itens"])
+        resposta = self.client.patch(self.url, {
+            "modo": "manual", "telefone": "9999", "data_inicio": "2030-02-01",
+        }, format="json")
+        self.assertEqual(resposta.status_code, 400)
+        self.assertEqual(self.client.get(self.url).json(), depois)
+
+    def test_adicionar_item_cota_apenas_a_nova_linha(self):
+        antes = self.criar_locacao()
+        UnidadeBrinquedo.objects.create(
+            brinquedo=self.brinquedo, codigo="MANUAL-EXTRA",
+            status=UnidadeBrinquedo.Status.DISPONIVEL,
+        )
+        resposta = self.client.patch(self.url, {
+            "modo": "manual", "itens": [
+                *self.formulario["itens"],
+                {"tipo_item": "brinquedo", "item_id": self.brinquedo.id,
+                 "quantidade": 1, "preco_unitario_snapshot": "1.00"},
+            ],
+        }, format="json")
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        depois = self.client.get(self.url).json()
+        self.assertIn(antes["itens"][0], depois["itens"])
+        self.assertEqual(depois["valores"]["total_estimado_snapshot"], "410.00")
+        self.assertEqual(depois["data_fim_locacao"], "2030-01-31")
+        self.assertEqual(depois["reservas"], [])
+
+
+    def test_resumo_de_pedido_antigo_com_taxa_calculada_nula(self):
+        antes = self.criar_locacao()
+        Pedido.objects.filter(pk=antes["id"]).update(
+            taxa_entrega_status_snapshot=Pedido.StatusTaxaEntrega.CALCULADA,
+            taxa_entrega_retirada_snapshot=None,
+        )
+        resposta = self.client.post(
+            self.url + "alterar-status/", {"status": Pedido.Status.RESERVADO}, format="json"
+        )
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+        self.assertIn("a confirmar", resposta.data["whatsapp_resumo"])
+
+    def test_prazo_sem_preco_desfaz_telefone_e_itens(self):
+        antes = self.criar_locacao()
+        resposta = self.client.patch(self.url, {
+            "modo": "manual", "telefone": "9999", "periodo_locacao": "diaria",
+        }, format="json")
+        self.assertEqual(resposta.status_code, 400)
+        self.assertEqual(self.client.get(self.url).json(), antes)
+
     def test_corrigir_telefone_no_formulario_preserva_locacao(self):
         antes = self.criar_locacao()
         resposta = self.client.patch(
