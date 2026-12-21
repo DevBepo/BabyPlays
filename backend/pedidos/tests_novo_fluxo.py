@@ -1,13 +1,59 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from unittest import skipUnless
 from datetime import timedelta
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.db import connection, connections
+from django.test import TestCase, TransactionTestCase
+from rest_framework.serializers import ValidationError
 from django.utils import timezone
 
 from catalogo.models import Brinquedo, UnidadeBrinquedo
-from .models import HistoricoPedido, Pedido, ReservaUnidade
+from .models import HistoricoPedido, ItemCarrinho, ItemPedido, Pedido, ReservaUnidade
 from .serializers import ConverterCarrinhoPedidoSerializer
-from .services import GestaoAdminPedidoService
+from .services import GestaoAdminPedidoService, ReservaPedidoService
+
+
+@skipUnless(connection.vendor == "postgresql", "Requer bloqueio de linhas PostgreSQL")
+class ConcorrenciaReservaTests(TransactionTestCase):
+    def test_apenas_um_pedido_reserva_a_ultima_unidade(self):
+        brinquedo = Brinquedo.objects.create(nome="Gangorra", preco_aluguel="100.00")
+        UnidadeBrinquedo.objects.create(brinquedo=brinquedo, codigo="G-01")
+        pedidos = []
+        for nome in ("Ana", "Bia"):
+            pedido = Pedido.objects.create(
+                nome_cliente_snapshot=nome, subtotal_itens_snapshot="100.00",
+                status=Pedido.Status.AGUARDANDO_ANALISE,
+            )
+            ItemPedido.objects.create(
+                pedido=pedido, tipo_item=ItemCarrinho.TipoItem.BRINQUEDO,
+                brinquedo=brinquedo, quantidade=1, nome_snapshot=brinquedo.nome,
+                preco_unitario_snapshot="100.00", subtotal_snapshot="100.00",
+            )
+            pedidos.append(pedido)
+
+        barreira = Barrier(2)
+
+        def reservar(pedido):
+            try:
+                connection.ensure_connection()
+                barreira.wait(timeout=10)
+                return ReservaPedidoService.reservar_unidades(pedido)["status"]
+            except ValidationError as erro:
+                self.assertIn("disponibilidade", erro.detail)
+                return "indisponivel"
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            resultados = list(executor.map(reservar, pedidos))
+        self.assertCountEqual(resultados, [Pedido.Status.RESERVADO, "indisponivel"])
+        self.assertEqual(ReservaUnidade.objects.count(), 1)
+        self.assertCountEqual(
+            Pedido.objects.values_list("status", flat=True),
+            [Pedido.Status.RESERVADO, Pedido.Status.AGUARDANDO_ANALISE],
+        )
 
 
 class CheckoutSemDatasTests(TestCase):
@@ -91,7 +137,6 @@ class RenovacaoPedidoTests(TestCase):
         )
         data_original = self.pedido.data_fim_locacao
 
-        from rest_framework.serializers import ValidationError
         with self.assertRaises(ValidationError):
             GestaoAdminPedidoService.renovar(
                 self.pedido, self.admin, data_original + timedelta(days=3)

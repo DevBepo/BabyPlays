@@ -3511,6 +3511,53 @@ class ReservaUnidadesPedidoAdminTests(APITestCase):
         self.pedido.save(update_fields=["status", "atualizado_em"])
         return item, unidade, reserva
 
+    def test_bloqueio_parcial_na_segunda_unidade_preserva_datas_de_todas(self):
+        self.autenticar_admin()
+        self.pedido = self.criar_pedido(status_pedido=Pedido.Status.RESERVADO)
+        item = self.criar_item_brinquedo(quantidade=2)
+        for codigo in ("A", "B"):
+            unidade = self.criar_unidade(codigo=codigo)
+            self.criar_reserva(unidade, item=item)
+        url = f"/api/admin/pedidos/{self.pedido.pk}/"
+        fim = self.data_fim + timedelta(days=1)
+        dados = {"data_inicio_locacao": self.data_inicio, "data_fim_locacao": fim}
+        resposta = self.client.patch(url, dados, format="json")
+        self.assertEqual(resposta.status_code, 200, resposta.data)
+
+        ReservaUnidade.objects.create(
+            pedido=self.criar_pedido(), unidade_brinquedo=unidade, data_inicio=fim,
+        )
+        novo_fim = fim + timedelta(days=1)
+        for acao, enviar, destino, payload in [
+            ("reagendar", self.client.patch, url, {**dados, "data_fim_locacao": novo_fim}),
+            ("renovar", self.client.post, url + "renovar/", {"nova_data_fim": novo_fim}),
+        ]:
+            with self.subTest(acao=acao):
+                resposta = enviar(destino, payload, format="json")
+                self.assertIn("disponibilidade", resposta.data)
+                self.pedido.refresh_from_db()
+                self.assertEqual(self.pedido.data_fim_locacao, fim)
+                self.assertEqual(
+                    list(self.pedido.reservas_unidades.values_list("data_fim", flat=True)),
+                    [fim, fim],
+                )
+
+    def test_aloca_intervalo_entre_reservas_adjacentes(self):
+        self.autenticar_admin()
+        self.pedido = self.criar_pedido()
+        self.criar_item_brinquedo()
+        unidade = self.criar_unidade()
+        for inicio, fim in [
+            (self.data_inicio - timedelta(days=1), self.data_inicio),
+            (self.data_fim, self.data_fim + timedelta(days=1)),
+        ]:
+            ReservaUnidade.objects.create(
+                pedido=self.criar_pedido(), unidade_brinquedo=unidade,
+                data_inicio=inicio, data_fim=fim,
+            )
+        resposta = self.client.post(self.url(), {}, format="json")
+        self.assertEqual(resposta.status_code, status.HTTP_200_OK, resposta.data)
+
     def test_admin_reserva_unidades_de_pedido_com_brinquedo_avulso(self):
         self.autenticar_admin()
         self.pedido = self.criar_pedido()
@@ -3648,6 +3695,13 @@ class ReservaUnidadesPedidoAdminTests(APITestCase):
         reserva = ReservaUnidade.objects.get(pedido=self.pedido)
         self.assertIsNone(reserva.data_inicio)
         self.assertIsNone(reserva.data_fim)
+
+        outro = self.criar_pedido()
+        self.criar_item_brinquedo(pedido=outro)
+        resposta = self.client.post(self.url(outro), {}, format="json")
+        self.assertEqual(resposta.status_code, 400)
+        self.assertIn("disponibilidade", resposta.data)
+        self.assertFalse(outro.reservas_unidades.exists())
 
     def test_reserva_rejeita_periodo_invalido(self):
         self.autenticar_admin()
