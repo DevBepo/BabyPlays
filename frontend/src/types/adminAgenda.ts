@@ -10,6 +10,8 @@ export type AdminAgendaEventType =
 
 export type AdminAgendaTypeFilter = AdminAgendaEventType | "todos";
 
+export type AdminAgendaStatusFilter = AdminPedidoStatus | "todos";
+
 export type AdminAgendaPeriod = {
   inicio: string;
   fim: string;

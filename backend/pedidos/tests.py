@@ -3237,6 +3237,247 @@ class PedidoAdminAgendaAPITests(APITestCase):
             ["locacao_em_andamento", "retirada"],
         )
 
+    def test_agenda_preserva_condicao_de_aceite_e_data_operacional(self):
+        self.autenticar_admin()
+        data_criacao = self.data_inicio - timedelta(days=20)
+        data_operacional = self.data_inicio + timedelta(days=2)
+        reserva = self.criar_pedido(
+            Pedido.Status.RESERVADO,
+            data_inicio=data_operacional,
+            nome_snapshot="Cliente reserva com aceite",
+        )
+        contrato_pendente = self.criar_pedido(
+            Pedido.Status.RESERVADO,
+            data_inicio=data_operacional,
+            nome_snapshot="Cliente reserva sem aceite",
+        )
+        self.definir_data_criacao(reserva, data_criacao)
+        self.definir_data_criacao(contrato_pendente, data_criacao)
+        self.criar_item_brinquedo(reserva)
+        self.criar_item_brinquedo(contrato_pendente)
+        self.criar_aceite(reserva)
+
+        response = self.client.get(
+            self.agenda_url,
+            self.parametros(tipo="reserva,contrato_pendente"),
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        eventos_por_pedido = {
+            evento["pedido"]["id"]: evento
+            for evento in response.data["eventos"]
+        }
+        self.assertEqual(
+            eventos_por_pedido[reserva.id]["tipo"],
+            "reserva",
+        )
+        self.assertEqual(
+            eventos_por_pedido[contrato_pendente.id]["tipo"],
+            "contrato_pendente",
+        )
+        self.assertEqual(
+            eventos_por_pedido[reserva.id]["data"],
+            data_operacional.isoformat(),
+        )
+        self.assertEqual(
+            eventos_por_pedido[contrato_pendente.id]["data"],
+            data_operacional.isoformat(),
+        )
+
+    def test_pendencia_global_segue_tipo_e_exclui_evento_visivel(self):
+        self.autenticar_admin()
+        pedido = self.criar_pedido(Pedido.Status.RESERVADO)
+        self.remover_datas_operacionais(pedido)
+        self.definir_data_criacao(pedido, self.data_inicio)
+        self.criar_item_brinquedo(pedido)
+        self.criar_unidade(codigo="AGENDA-PENDENCIA-001")
+        self.criar_aceite(pedido)
+
+        sem_filtro = self.client.get(self.agenda_url, self.parametros())
+        filtro_reserva = self.client.get(
+            self.agenda_url,
+            self.parametros(tipo="reserva"),
+        )
+        filtro_entrega = self.client.get(
+            self.agenda_url,
+            self.parametros(tipo="entrega"),
+        )
+
+        self.assertEqual(sem_filtro.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [evento["tipo"] for evento in sem_filtro.data["eventos"]],
+            ["reserva"],
+        )
+        self.assertEqual(sem_filtro.data["pedidos_sem_data"], [])
+        self.assertEqual(sem_filtro.data["resumo"]["total"], 1)
+        self.assertEqual(sem_filtro.data["resumo"]["sem_data"], 0)
+
+        self.assertEqual(filtro_reserva.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [evento["pedido"]["id"] for evento in filtro_reserva.data["eventos"]],
+            [pedido.id],
+        )
+        self.assertEqual(filtro_reserva.data["pedidos_sem_data"], [])
+        self.assertEqual(filtro_reserva.data["resumo"]["sem_data"], 0)
+
+        self.assertEqual(filtro_entrega.status_code, status.HTTP_200_OK)
+        self.assertEqual(filtro_entrega.data["eventos"], [])
+        self.assertEqual(
+            [pendencia["id"] for pendencia in filtro_entrega.data["pedidos_sem_data"]],
+            [pedido.id],
+        )
+        self.assertEqual(filtro_entrega.data["resumo"], {
+            "total": 0,
+            "sem_data": 1,
+            "por_tipo": {
+                "aguardando_analise": 0,
+                "reserva": 0,
+                "entrega": 0,
+                "retirada": 0,
+                "contrato_pendente": 0,
+                "locacao_em_andamento": 0,
+            },
+        })
+
+    def test_pendencia_global_mantem_status_ao_navegar_e_recarregar(self):
+        self.autenticar_admin()
+        pedido = self.criar_pedido(Pedido.Status.RESERVADO)
+        self.remover_datas_operacionais(pedido)
+        self.definir_data_criacao(pedido, self.data_inicio)
+        self.criar_item_brinquedo(pedido)
+        self.criar_aceite(pedido)
+
+        periodo_atual = self.parametros(tipo="entrega", status=Pedido.Status.RESERVADO)
+        outra_semana = {
+            "inicio": (self.data_inicio + timedelta(days=14)).isoformat(),
+            "fim": (self.data_inicio + timedelta(days=20)).isoformat(),
+            "tipo": "entrega",
+            "status": Pedido.Status.RESERVADO,
+        }
+
+        primeira_atual = self.client.get(self.agenda_url, periodo_atual)
+        segunda_atual = self.client.get(self.agenda_url, periodo_atual)
+        outra = self.client.get(self.agenda_url, outra_semana)
+
+        self.assertEqual(primeira_atual.status_code, status.HTTP_200_OK)
+        self.assertEqual(primeira_atual.data, segunda_atual.data)
+        for resposta in (primeira_atual, outra):
+            self.assertEqual(resposta.data["eventos"], [])
+            self.assertEqual(
+                [pendencia["id"] for pendencia in resposta.data["pedidos_sem_data"]],
+                [pedido.id],
+            )
+            self.assertEqual(
+                resposta.data["pedidos_sem_data"][0]["status"],
+                Pedido.Status.RESERVADO,
+            )
+            self.assertEqual(resposta.data["resumo"]["total"], 0)
+            self.assertEqual(resposta.data["resumo"]["sem_data"], 1)
+
+    def test_pendencias_respeitam_filtro_de_status(self):
+        self.autenticar_admin()
+        aguardando = self.criar_pedido(
+            Pedido.Status.AGUARDANDO_ANALISE,
+            nome_snapshot="Cliente aguardando",
+        )
+        reservado = self.criar_pedido(
+            Pedido.Status.RESERVADO,
+            nome_snapshot="Cliente reservado",
+        )
+        for pedido in (aguardando, reservado):
+            self.remover_datas_operacionais(pedido)
+            self.definir_data_criacao(pedido, self.data_inicio - timedelta(days=10))
+            self.criar_item_brinquedo(pedido)
+
+        sem_filtro = self.client.get(self.agenda_url, self.parametros())
+        apenas_aguardando = self.client.get(
+            self.agenda_url,
+            self.parametros(status=Pedido.Status.AGUARDANDO_ANALISE),
+        )
+        apenas_reservado = self.client.get(
+            self.agenda_url,
+            self.parametros(status=Pedido.Status.RESERVADO),
+        )
+
+        self.assertEqual(sem_filtro.status_code, status.HTTP_200_OK)
+        self.assertEqual(sem_filtro.data["eventos"], [])
+        self.assertEqual(
+            [pendencia["id"] for pendencia in sem_filtro.data["pedidos_sem_data"]],
+            [aguardando.id, reservado.id],
+        )
+        self.assertEqual(sem_filtro.data["resumo"]["sem_data"], 2)
+
+        self.assertEqual(apenas_aguardando.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [pendencia["id"] for pendencia in apenas_aguardando.data["pedidos_sem_data"]],
+            [aguardando.id],
+        )
+        self.assertEqual(apenas_aguardando.data["resumo"]["sem_data"], 1)
+        self.assertEqual(apenas_aguardando.data["resumo"]["total"], 0)
+
+        self.assertEqual(apenas_reservado.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [pendencia["id"] for pendencia in apenas_reservado.data["pedidos_sem_data"]],
+            [reservado.id],
+        )
+        self.assertEqual(apenas_reservado.data["resumo"]["sem_data"], 1)
+        self.assertEqual(apenas_reservado.data["resumo"]["total"], 0)
+
+    def test_agenda_nao_deduplica_eventos_do_mesmo_pedido_no_calendario(self):
+        self.autenticar_admin()
+        pedido = self.criar_pedido(
+            Pedido.Status.EM_LOCACAO,
+            data_inicio=self.data_inicio,
+            data_fim=self.data_inicio + timedelta(days=2),
+        )
+        self.criar_item_brinquedo(pedido)
+        self.criar_unidade(
+            status_unidade=UnidadeBrinquedo.Status.EM_LOCACAO,
+            codigo="AGENDA-DOIS-EVENTOS-001",
+        )
+
+        response = self.client.get(self.agenda_url, self.parametros())
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(response.data["eventos"]), 2)
+        self.assertEqual(
+            {evento["pedido"]["id"] for evento in response.data["eventos"]},
+            {pedido.id},
+        )
+        self.assertEqual(
+            [evento["tipo"] for evento in response.data["eventos"]],
+            ["locacao_em_andamento", "retirada"],
+        )
+        self.assertEqual(response.data["resumo"]["total"], 2)
+        self.assertEqual(response.data["resumo"]["por_tipo"]["locacao_em_andamento"], 1)
+        self.assertEqual(response.data["resumo"]["por_tipo"]["retirada"], 1)
+
+    def test_pendencias_nao_expoem_dados_de_auditoria_do_aceite(self):
+        self.autenticar_admin()
+        pedido = self.criar_pedido(Pedido.Status.CONFIRMADO)
+        self.remover_datas_operacionais(pedido)
+        self.definir_data_criacao(pedido, self.data_inicio - timedelta(days=10))
+        self.criar_item_brinquedo(pedido)
+        self.criar_aceite(pedido)
+
+        response = self.client.get(
+            self.agenda_url,
+            self.parametros(tipo="entrega"),
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(response.data["pedidos_sem_data"]), 1)
+        pendencia = response.data["pedidos_sem_data"][0]
+        for campo in (
+            "aceite_contrato",
+            "email_cliente_snapshot",
+            "ip",
+            "user_agent",
+            "contrato_texto_snapshot",
+            "contrato_versao_snapshot",
+        ):
+            self.assertNotIn(campo, pendencia)
+
     def test_locacao_em_andamento_nao_muda_de_data_ao_navegar_na_agenda(self):
         self.autenticar_admin()
         pedido = self.criar_pedido(
