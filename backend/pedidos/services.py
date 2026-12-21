@@ -1944,9 +1944,17 @@ class GestaoAdminPedidoService:
         reservas = OperacaoLocacaoService._reservas_ativas_travadas(pedido)
         unidades_por_id = OperacaoLocacaoService._unidades_travadas(reservas)
 
+        em_locacao = pedido.status == Pedido.Status.EM_LOCACAO
+        if em_locacao:
+            OperacaoLocacaoService._validar_reservas_compativeis(pedido, reservas)
+
         for reserva in reservas:
             unidade = unidades_por_id[reserva.unidade_brinquedo_id]
-            if unidade.status == UnidadeBrinquedo.Status.EM_LOCACAO:
+            if em_locacao:
+                if unidade.status != UnidadeBrinquedo.Status.EM_LOCACAO:
+                    raise serializers.ValidationError(
+                        {"unidades": "Unidade reservada nao esta em locacao."}
+                    )
                 unidade.status = status_unidade_em_locacao
                 unidade.save(update_fields=["status", "atualizado_em"])
             reserva.status = ReservaUnidade.Status.CANCELADA
@@ -1954,7 +1962,7 @@ class GestaoAdminPedidoService:
 
         pedido.status = Pedido.Status.AGUARDANDO_ANALISE
         pedido.save(update_fields=["status", "atualizado_em"])
-        return pedido
+        return [{"id": u.pk, "status": u.status} for u in unidades_por_id.values()]
 
     @staticmethod
     def _snapshot_item_manual(dados):
@@ -2280,7 +2288,7 @@ class GestaoAdminPedidoService:
     def cancelar(pedido, usuario_admin):
         pedido = Pedido.objects.select_for_update().get(pk=pedido.pk)
         anterior = pedido.status
-        GestaoAdminPedidoService._reverter_para_analise(
+        unidades = GestaoAdminPedidoService._reverter_para_analise(
             pedido,
             status_unidade_em_locacao=UnidadeBrinquedo.Status.STANDBY,
         )
@@ -2288,13 +2296,13 @@ class GestaoAdminPedidoService:
         pedido.save(update_fields=["status", "atualizado_em"])
         GestaoAdminPedidoService._registrar(
             pedido, usuario_admin, HistoricoPedido.Acao.STATUS_ALTERADO,
-            {"anterior": anterior, "novo": pedido.status},
+            {"anterior": anterior, "novo": pedido.status, "unidades": unidades},
         )
         return pedido
 
     @staticmethod
     @transaction.atomic
-    def alterar_status(pedido, usuario_admin, novo_status):
+    def alterar_status(pedido, usuario_admin, novo_status, *, sem_saida_fisica=False):
         pedido = Pedido.objects.select_for_update().get(pk=pedido.pk)
         if pedido.status == novo_status:
             return pedido
@@ -2302,8 +2310,19 @@ class GestaoAdminPedidoService:
         if novo_status == Pedido.Status.CANCELADO:
             return GestaoAdminPedidoService.cancelar(pedido, usuario_admin)
 
+        dados = {"anterior": anterior, "novo": novo_status}
+        if anterior == Pedido.Status.EM_LOCACAO and novo_status != Pedido.Status.RETIRADO:
+            dados["sem_saida_fisica"] = True
+            if sem_saida_fisica is not True:
+                raise serializers.ValidationError({
+                    "sem_saida_fisica": (
+                        "Confirme que nenhuma unidade saiu fisicamente. Se voltou, registre "
+                        "a retirada. Se ainda esta com o cliente ou ha duvida, mantenha a locacao."
+                    )
+                })
+
         if novo_status == Pedido.Status.AGUARDANDO_ANALISE:
-            GestaoAdminPedidoService._reverter_para_analise(pedido)
+            dados["unidades"] = GestaoAdminPedidoService._reverter_para_analise(pedido)
         else:
             ordem = {
                 Pedido.Status.AGUARDANDO_ANALISE: 0,
@@ -2313,7 +2332,7 @@ class GestaoAdminPedidoService:
                 Pedido.Status.RETIRADO: 4,
             }
             if pedido.status not in ordem or ordem[pedido.status] > ordem[novo_status]:
-                pedido = GestaoAdminPedidoService._reverter_para_analise(pedido)
+                dados["unidades"] = GestaoAdminPedidoService._reverter_para_analise(pedido)
 
             if ordem[pedido.status] < ordem[Pedido.Status.RESERVADO] <= ordem[novo_status]:
                 ReservaPedidoService.reservar_unidades(pedido)
@@ -2326,11 +2345,12 @@ class GestaoAdminPedidoService:
             pedido = Pedido.objects.get(pk=pedido.pk)
             if ordem[pedido.status] < ordem[Pedido.Status.RETIRADO] <= ordem[novo_status]:
                 OperacaoLocacaoService.registrar_retirada(pedido, usuario_admin)
+                return Pedido.objects.get(pk=pedido.pk)
 
         pedido = Pedido.objects.get(pk=pedido.pk)
         GestaoAdminPedidoService._registrar(
             pedido, usuario_admin, HistoricoPedido.Acao.STATUS_ALTERADO,
-            {"anterior": anterior, "novo": pedido.status},
+            dados,
         )
         return pedido
 
@@ -2537,6 +2557,14 @@ class OperacaoLocacaoService:
 
         pedido.status = Pedido.Status.RETIRADO
         pedido.save(update_fields=["status", "atualizado_em"])
+        GestaoAdminPedidoService._registrar(
+            pedido, usuario_admin, HistoricoPedido.Acao.STATUS_ALTERADO,
+            {
+                "anterior": Pedido.Status.EM_LOCACAO,
+                "novo": pedido.status,
+                "unidades": [{"id": u.pk, "status": u.status} for u in unidades_atualizadas],
+            },
+        )
 
         return OperacaoLocacaoService._resposta(
             pedido,

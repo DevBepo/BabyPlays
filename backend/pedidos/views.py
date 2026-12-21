@@ -412,7 +412,8 @@ class AdminAlterarStatusPedidoView(APIView):
         serializer = AlterarStatusPedidoAdminSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         pedido = GestaoAdminPedidoService.alterar_status(
-            pedido, request.user, serializer.validated_data["status"]
+            pedido, request.user, serializer.validated_data["status"],
+            sem_saida_fisica=serializer.validated_data["sem_saida_fisica"],
         )
         return Response(PedidoSerializer(pedido).data)
 

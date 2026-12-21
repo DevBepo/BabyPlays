@@ -676,6 +676,7 @@ class RenovarPedidoAdminSerializer(serializers.Serializer):
 
 
 class AlterarStatusPedidoAdminSerializer(serializers.Serializer):
+    sem_saida_fisica = serializers.JSONField(required=False, default=False)
     status = serializers.ChoiceField(choices=Pedido.Status.choices)
 
 

@@ -17,6 +17,7 @@ import {
   atualizarDatasAdminPedido,
   renovarAdminPedido,
   alterarStatusAdminPedido,
+  confirmarAlteracaoStatus,
   excluirAdminPedido,
 } from "@/services/adminPedidos";
 import type { ApiError, ApiErrorData } from "@/types/api";
@@ -413,15 +414,17 @@ export default function DetalhePedidoPage() {
   }
 
   async function handleAlterarStatus(status: string) {
-    if (!pedidoId || !status || !window.confirm(`Alterar o pedido para ${status}?`)) return;
-    await recarregarApos(() => alterarStatusAdminPedido(pedidoId, status), "Status atualizado com sucesso.");
+    if (!pedidoId || !pedido || !status) return;
+    const dados = confirmarAlteracaoStatus(pedido.status, status, (texto) => window.confirm(texto));
+    if (!dados) return;
+    await recarregarApos(() => alterarStatusAdminPedido(pedidoId, dados), "Status atualizado com sucesso.");
   }
 
   async function handleDelete() {
     if (!pedidoId || !pedido) return;
     if (
       !window.confirm(
-        `Excluir o pedido #${pedido.id} da operação? Ele será cancelado e removido das telas operacionais, preservando contrato e histórico.`,
+        `Excluir o pedido #${pedido.id} da operação? Ele será cancelado e removido das telas operacionais, preservando contrato e histórico.${pedido.status === "em_locacao" ? " As unidades irão para standby." : ""}`,
       )
     ) return;
 
