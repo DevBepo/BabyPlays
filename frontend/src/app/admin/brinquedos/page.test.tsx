@@ -255,6 +255,8 @@ describe("Admin de brinquedos - cadastro rapido", () => {
 
   it("rejeita lote e reenvia fotos para o mesmo brinquedo", async () => {
     let envios = 0;
+    let concluir!: () => void;
+    const pendente = new Promise<void>((resolve) => { concluir = resolve; });
     const fetchControlado = instalarFetchControlado((requisicao) => {
       const url = new URL(requisicao.url);
       if (requisicao.method === "GET" && url.pathname === "/api/categorias/") {
@@ -274,7 +276,7 @@ describe("Admin de brinquedos - cadastro rapido", () => {
             body: { imagem: ["Arquivo invalido. Envie uma imagem real."] },
           };
         }
-        return { status: 201, body: uploadResposta([101]) };
+        return pendente.then(() => ({ status: 201, body: uploadResposta([101]) }));
       }
       return undefined;
     });
@@ -289,6 +291,8 @@ describe("Admin de brinquedos - cadastro rapido", () => {
     ).toBeInTheDocument();
     expect(screen.getByText(/Brinquedo #10 criado/)).toBeInTheDocument();
     await usuario.click(screen.getByRole("button", { name: "Reenviar fotos" }));
+    expect(entrada).toBeDisabled();
+    concluir();
 
     await waitFor(() => {
       expect(screen.queryByLabelText("Adicionar fotos")).not.toBeInTheDocument();

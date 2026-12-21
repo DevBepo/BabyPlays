@@ -183,6 +183,8 @@ describe("Novo brinquedo - selecao de fotos", () => {
 
   it("rejeita lote, mantem a previa corrigida e reenvia para o mesmo ID", async () => {
     let envios = 0;
+    let concluir!: () => void;
+    const pendente = new Promise<void>((resolve) => { concluir = resolve; });
     const fetchControlado = instalarFetchControlado((requisicao) => {
       const url = new URL(requisicao.url);
       if (requisicao.method === "GET" && url.pathname === "/api/categorias/") {
@@ -199,7 +201,7 @@ describe("Novo brinquedo - selecao de fotos", () => {
             body: { imagem: ["Arquivo invalido. Envie uma imagem real."] },
           };
         }
-        return { status: 201, body: uploadResposta([101, 102]) };
+        return pendente.then(() => ({ status: 201, body: uploadResposta([101, 102]) }));
       }
       return undefined;
     });
@@ -222,6 +224,8 @@ describe("Novo brinquedo - selecao de fotos", () => {
     await usuario.click(within(itens[1]).getByRole("button", { name: /Remover/ }));
 
     await usuario.click(screen.getByRole("button", { name: "Reenviar fotos" }));
+    expect(entrada).toBeDisabled();
+    concluir();
 
     await waitFor(() => {
       expect(routerPush).toHaveBeenCalledWith("/admin/brinquedos");
